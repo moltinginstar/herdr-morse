@@ -59,8 +59,9 @@ enabled = false
 
 The `setup` action makes this edit and the `$morse` row edit below on this
 machine's config, after a backup, and writes the acknowledgement into
-`morse.json`. It refuses a symlinked (managed) config and writes the proposed
-file next to its state instead. Reload/restart the relevant clients as required by Herdr. A server config alone
+`morse.json`. A symlinked config is edited at its target, with the backup beside it. A
+read-only target (a Nix store file, say) is left alone: setup fails with the two
+edits spelled out and writes the proposed file next to its state. Reload/restart the relevant clients as required by Herdr. A server config alone
 is not proof of a local/remote client's effective audio settings. The stock API
 cannot inspect client-local configuration, so the watcher **refuses to start**
 until you acknowledge this setup. It cannot detect subsequent re-enabling.
@@ -69,7 +70,7 @@ Create `morse.json` in the plugin-owned `HERDR_PLUGIN_CONFIG_DIR` (stock injects
 this path into actions; normally `<Herdr config dir>/plugins/config/herdr.morse`):
 
 ```json
-{"native_sound_disabled":true,"mode":"grouped"}
+{"native_sound_disabled":true,"mode":"position"}
 ```
 
 This is a user acknowledgement, **not** an automatic native-sound check.
@@ -96,7 +97,7 @@ Apply the same icon-then-identifier ordering to the first row of **each existing
 `rows_by_agent` override**; those layouts replace rather than extend the main
 rows. Do not replace a custom layout with the defaults above. Styled occurrences
 can use `{ token = "$morse" }`.
-The adapter never edits your config or forces `agent.view.set`.
+The watcher never installs an agent view; on start and on `stop` it clears one left by an earlier build (`agent.view.clear` scoped to its own source).
 
 ## Actions and CLI
 
@@ -131,7 +132,7 @@ Read `herdr plugin log list` for action output, or run the binary directly:
 ```sh
 HERDR_SOCKET_PATH=/path/to/stock/socket \
   target/release/herdr-morse watch --native-sound-disabled \
-  --state-dir /tmp/my-morse-private --mode grouped \
+  --state-dir /tmp/my-morse-private --mode position \
   --event-log /tmp/morse-events.jsonl --record-dir /tmp/morse-records
 ```
 
@@ -167,15 +168,15 @@ parent remains alive are supported and begin with a silent baseline.
 
 `morse.json` is bounded to 64 KiB and rejects unknown fields. The watcher checks
 `morse.json` and Herdr's `config.toml` once a second; on a change it re-executes
-itself in place (same PID and plugin action, labels and view kept), so edits such as
-`mode` or `ui.agent_panel_sort` apply without a restart.
+itself in place (same PID and plugin action, labels kept), so edits such as
+`mode` apply without a restart.
 Full example:
 
 ```json
 {
   "native_sound_disabled": true,
   "autostart": true,
-  "mode": "auto",
+  "mode": "position",
   "suppress_focused_done": true,
   "done_cue": "sounds/my-done.mp3",
   "request_cue": "sounds/my-request.mp3",
@@ -205,7 +206,7 @@ There is no automatic import of Herdr's per-agent/native sound overrides.
 | `HERDR_MORSE_CONFIG_PATH` | Explicit config file override; missing file is an error. |
 | `HERDR_PLUGIN_ROOT` | Bundled cue root; otherwise derived from the standalone target binary location. |
 | `HERDR_BIN_PATH` | Reported by doctor; no CLI subprocess needed because transport is direct public JSON. |
-| `HERDR_MORSE_MODE`, `--mode` | `auto` (default: follow Herdr's `ui.agent_panel_sort`), `spaces`/`grouped`, `priority`, or `identity`; CLI wins over environment, environment over JSON. |
+| `HERDR_MORSE_MODE`, `--mode` | `position` (default: snapshot order, which is the sidebar's grouped order) or `identity`; CLI wins over environment, environment over JSON. |
 | `suppress_focused_done` (JSON) | Default `true`: like native Herdr, skip the Done cue when Herdr marks the finish as seen (you were on that tab with the terminal window focused). Request cues always play. |
 | `--native-sound-disabled` | Explicit acknowledgement, equivalent to environment value `1`. |
 | `--done-cue`, `--request-cue`, `--global-cue` | CLI overrides; relative paths resolve against current working directory. |
@@ -233,7 +234,8 @@ subscriptions on topology changes, and reads `session.snapshot` on a separate
 connection. Events are invalidations, never state replay. Events arriving during
 a read trigger another read, with a 60 ms coalescing interval; a periodic 500 ms
 read also catches late identity/title/session changes and missed invalidations.
-Metadata uses per-pane two-second refresh deadlines and a five-second TTL.
+Local metadata uses per-pane two-second refresh deadlines and a five-second TTL
+(remote machines use longer ones; see below).
 Publication is a coalesced rotating queue, limited to two attempted operations or
 100 ms per chunk, checked between operations. One admitted RPC (or a cleanup
 read/write pair) may finish beyond that chunk budget. Each RPC connection,
@@ -249,17 +251,60 @@ New live instances observed later get one Morse startup identifier. `terminal_id
 anchors continuity across moving panes; late session enrichment does not create
 a second instance/startup. A changed known session/agent or sequence regression
 retires the old lifecycle. Disappearance frees an identity slot; slot reuse does
-not inherit queued audio. Labels are `A..Z,0..9,AA,...` in sidebar order: native
-workspace/tab/layout order (`spaces`), Herdr's attention order (`priority`:
-blocked, done, working, idle; newest change first), or stable slots (`identity`).
+not inherit queued audio. Labels are `A..Z,0..9,AA,...` in snapshot order, which
+is the sidebar's grouped workspace/tab/layout order (`position`), or stable slots
+(`identity`).
 Identity slots are remembered per agent session (512 most recent) in the state
 directory, so a resumed Claude session keeps its label across watcher restarts.
 
-The watcher installs a plugin-owned Herdr agent view sorted by a second token,
-`morse_rank` (zero-padded label index). The sidebar, compact rail, mobile list,
-indexed focus and next/previous navigation therefore all list agents in label
-order on every client. While the view is active the sidebar header reads
-`morse <mode>` and click-to-toggle sorting is disabled; `stop` clears it.
+The watcher publishes only the `morse` token and leaves sorting to Herdr. An
+agent view cannot sort by machine, so a letter sort would interleave machines in a
+multi-machine client; and the priority/grouped toggle is a per-client preference
+that the server-side watcher cannot read. Letters therefore follow the grouped
+order, and a client sorted by priority shows them out of order.
+
+Machines are told apart by pitch instead of by unique letters (`pcm::note`). This
+computer plays C5; the saved machines, by their 1-based place in `endpoints.json`
+counting disabled entries, take E5, G5, C6, E6, G6, then the remaining C-major
+scale notes, then the remaining semitones up to C7, then ever-finer subdivisions
+of those semitones, so no two places share a pitch. Each machine numbers its own
+agents, so two machines can both show `A`; the row's machine column and the
+pitch disambiguate.
+
+`$morse` shows the label as letters or as code (`sidebar`, `pcm::code`); a
+listener decodes either form (`pcm::decode`), since each machine's own setting
+picks how its tokens read. The note cannot appear in `$morse`: a token is
+written by the agent's own machine, which cannot know the viewer's list order,
+and the machine header has no plugin-writable field. The `status` action lists
+the notes instead (`remote::notes`).
+
+### Remote letters
+
+A remote machine's `$morse` tokens live on that machine's server, so any letter
+shown for a remote agent was written there. One side writes them:
+
+- If the machine's own Morse is enabled (`plugin.list`), it labels its agents
+  and this computer only reads the letters it shows.
+- If it isn't installed or enabled, this computer writes the letters itself,
+  through the same bridge, in the shared mode and sidebar form.
+- Enabled is not running, so this computer also takes over when an enabled
+  machine leaves every agent unlabeled for three seconds. An unlabeled read
+  triggers a `plugin.list` recheck at most once a second, so a disable hands
+  over in about a third of a second.
+- A writer keeps writing until it sees a foreign letter: a shown token that
+  differs from what it last published for that pane. It then never overwrites;
+  it steps aside at once if the machine's Morse is enabled, otherwise after one
+  more `plugin.list` check. Two laptops watching a Morse-less machine therefore
+  settle on whichever wrote first.
+
+Remote letters use a 60-second TTL refreshed every 20 seconds, since every write
+is an SSH round trip (35-160 ms measured) and a five-second TTL blinked with many
+agents. Writes go out in parallel batches of six, under OpenSSH's default ten
+sessions per connection; a 29-agent relabel takes about 1.6 seconds. On a clean
+stop the writer reads one snapshot and clears, in parallel, only the letters that
+still equal its own, within two seconds (27 agents cleared in 0.65 s). After a
+crash its letters linger up to the TTL. In `identity` mode a remote's slots are
+kept per machine (`remote-<id>.identity.json`).
 
 Pane-local publication errors do not reset healthy agents or subscriptions.
 Failed panes retry after 2/4/8 seconds, coalescing changed labels, and status
@@ -289,7 +334,7 @@ and label/state revalidation, decode cache, and disk completion dedup. A dedicat
 owned watchdog holds the shared audio lock and owns the decoder and player, so native
 processes cannot overlap across cooperating watchers or survive loss of their
 watchdog input pipe. It retains the copied tested watchdog rather than replacing
-native playback with mocks. Morse uses 24 kHz mono PCM, 660 Hz, a 70 ms unit and
+native playback with mocks. Morse uses 24 kHz mono PCM, the machine's pitch, a 70 ms unit and
 one-unit (70 ms) zero-sample label/cue gap. The combined label + original cue is
 one WAV player operation. The player is `/usr/bin/afplay` on macOS; on Linux
 the first of `paplay`, `pw-play`, `aplay` or `ffplay` on `PATH`. The bundled cues
@@ -304,18 +349,18 @@ are used for supported observed agents (maximum 16,384 agents/panes per snapshot
 
 | Requirement | Actual implementation / remaining gap |
 | --- | --- |
-| Exact visible position | Enforced by the plugin's agent view on every client of this server. Rows sort by the label token itself, so rows and labels always move together; priority changes appear after one poll/publication round. A crashed watcher leaves the view until stop/disable; once tokens expire (5 s) rows fall back to spaces order. In a multi-machine client the active endpoint's view sorts all rows, and labels are per server, so two machines can both show `A`. |
-| Sidebar rendering | Requires manual `$morse` placement after `state_icon` in each expanded layout. Compact/mobile layouts omit tokens but follow label order; truncation and styles can hide labels. |
+| Exact visible position | Letters follow the grouped order Herdr reports. A client sorted by priority (a per-client preference the watcher cannot read) shows them out of order, and `identity` mode keeps letters through reorders. Labels are per server, so two machines can both show `A`; the pitch and the machine column tell them apart. |
+| Sidebar rendering | Requires manual `$morse` placement after `state_icon` in each expanded layout. Compact/mobile layouts omit tokens; truncation and styles can hide labels. |
 | Relabeling atomicity | Snapshot, metadata updates, and client rendering have no shared transaction; reorder/close can expose transient mismatches. Audio revalidates against latest observed label, not physical rendered pixels. |
-| Multiple clients/plugins | One shared token value per pane; competing writers are last-writer-wins. Cleanup compares current value to its last publication but cannot prove ownership when another writer writes the same value; reserve `$morse` exclusively. |
+| Multiple clients/plugins | One shared token value per pane; competing writers are last-writer-wins. Cleanup compares current value to its last publication but cannot prove ownership when another writer writes the same value; reserve `$morse` exclusively. On remote machines this computer yields to any letter it did not write. |
 | Exact-once transitions | Only observed current states are recoverable. Fast blocked/finish/lifecycle transitions between reads and all disconnected history can be missed. Reconnect deliberately suppresses historical audio. |
 | Startup identity | Silent baseline by design. Late enrichment is not startup; entirely hidden close/reuse with identical observable identity is not distinguishable. |
 | Native sound overlap | Explicit acknowledgement, **not** automatic verification of every client's config. Later native re-enabling can overlap; stop plugin before doing so. |
 | Native custom sounds/mutes | Explicit plugin paths/mute list only; no automatic server/client TOML or per-agent sound-config import. |
 | Lifecycle/autostart | Opt-in `ensure-watch` on server startup and on each `pane.agent_detected`/`pane.agent_status_changed`; it invokes the ordinary tracked watch action on server startup/handoff. No orphan hook. UI detach can leave audio active. Action-owned watchers stop after sampled public revocation; stop-first remains preferable. Direct CLI watchers are independent, and unchanged public fingerprints do not detect binary replacement. A crashed watcher restarts on the next agent detection or state change, not before; an explicit stop is remembered until the next start or server startup. A configuration-reload restart can briefly let a hook start a second watcher, which then exits with "watcher already running". Initial autostart baseline remains silent, including agents already present. |
-| Process crashes | Watchdog pipe ownership protects native cleanup when the watchdog survives helper death; crash metadata TTL is five seconds. OS-level SIGKILL cannot run adapter cleanup, and completion dedup is bounded, not durable event history. |
+| Process crashes | Watchdog pipe ownership protects native cleanup when the watchdog survives helper death; crash metadata TTL is five seconds locally and sixty on remote machines this computer labels. OS-level SIGKILL cannot run adapter cleanup, and completion dedup is bounded, not durable event history. |
 | State configuration | Shared runtime root required for global serialization; separate roots can create duplicate watchers; socket paths are canonicalized, so symlinked aliases share one watcher. Control path hashes are local identifiers, not a security boundary against the same UID. |
-| Remote | The watcher also tunnels over SSH to every enabled machine in Herdr's saved machines list (`endpoints.json`, or `machines_file`) and plays those agents' cues on this computer, using the letter each remote shows. It needs key-based SSH (`BatchMode`) and sshd stream-local forwarding. The remote should set `"audio": false` or its own speakers play too, and `first_letter` keeps its letters apart from local ones. Seen/unseen for remote finishes is that server's verdict, which follows its foreground client, so with two laptops attached the other laptop's focus can decide. A remote without the plugin shows no letters, so its agents play the plain cue with no letter in front. |
+| Remote | The watcher also reads every enabled machine in Herdr's saved machines list (`endpoints.json`, or `machines_file`) and plays those agents' cues on this computer, using the letter each remote shows. Each request runs the remote's own `herdr remote-api-bridge` over SSH: through Herdr's shared ControlMaster (`/tmp/hssh-<euid>/…`) when it is up, so password and keyboard-interactive logins work once Herdr has authenticated; otherwise through a private non-interactive master of its own. No port or socket forwarding is used, because `-L` through a mux client would attach the forward to Herdr's master and outlive the watcher. A remote's cues play on the remote's pitch (see above). The remote should set `"audio": false` if nobody sits at it, or its own speakers play too. Seen/unseen for remote finishes is that server's verdict, which follows its foreground client, so with two laptops attached the other laptop's focus can decide. A remote without the plugin, or with it disabled or stopped, is labeled by this computer (see Remote letters); a stopped-but-enabled one is unlabeled for about three seconds first. |
 | Platform | macOS and Linux. No Windows support: the helper uses Unix sockets, Unix file locks and Unix process control. |
 | Cue provenance | Original byte-identical upstream MP3s plus WAV conversions of them, covered by repository Apache-2.0 baseline with NOTICE; recording provenance not independently audited. Explicit user files supported. |
 | Resource bounds | 4 MiB JSON line, 16,384 panes/agents, 32 jobs, 15-second jobs, 8 MiB input/8-second decoded cue. Large snapshots/slow sockets can time out; bounded rotating metadata publication can degrade/expire labels and skip startup under backlog. Queue overflow/expiry intentionally drops cues; cancellation has a final-check/native-start observation window. Heavy native-device contention can consume the PCM-duration-plus-five-second playback budget (PulseAudio alone takes about two seconds to drain). A successful watchdog completion can race the helper timeout and be learned later through ledger dedup, so logs can show cancellation followed by duplicate instead of a direct play-end receipt. |
@@ -359,7 +404,14 @@ custom identifiers. Socket fixtures cover subscription loss recovery; no real
 stock history overflow was forced. Remote playback was tested against a Herdr server in a Debian container
 reached over SSH: request and done cues played locally with the remote's
 letters, a finish on the remote's active tab was skipped as seen, and cues
-resumed after the tunnel was killed. These scoped
+resumed after the connection was killed. A password-only remote (keys refused)
+was reached through Herdr's own master after `herdr machine reconnect`, and its
+request cue played locally. Remote labeling was tested against the same
+container: disabling its Morse handed the letters to this computer after about
+0.3 s of blank, re-enabling handed them back in one flip, a stopped-but-enabled
+remote was taken over after about four seconds, 30 remote agents kept their
+letters for 80 s with no blink, and a stop cleared every letter this computer
+wrote. Two laptops on one Morse-less remote were covered by unit tests only. These scoped
 results are not guarantees for every client layout, crash or scale boundary.
 
 Linux was tested on Debian bookworm arm64 in a container against the stock

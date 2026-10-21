@@ -120,14 +120,16 @@ fn doctor_uses_public_snapshot_and_reports_unverified_audio_guard() {
 #[test]
 fn invalid_modes_fail_explicitly() {
     let fixture = Fixture::new();
-    for mode in ["bogus", "alphabetical"] {
+    for mode in ["bogus", "alphabetical", "priority", "auto"] {
         let output = fixture
             .command("watch")
             .args(["--mode", mode])
             .output()
             .unwrap();
         assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("--mode requires"));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("use \"position\" or \"identity\"")
+        );
     }
 }
 

@@ -7,7 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -404,7 +404,8 @@ pub struct Audio {
     trace: Trace,
     dir: PathBuf,
     record_dir: Option<PathBuf>,
-    serial: u64,
+    /// The Morse tone, which tells machines apart.
+    pitch: f64,
     cache: VecDeque<(PathBuf, u64, SystemTime, Vec<u8>)>,
 }
 
@@ -414,13 +415,14 @@ impl Audio {
         trace: Trace,
         dir: PathBuf,
         record_dir: Option<PathBuf>,
+        pitch: f64,
     ) -> Self {
         Self {
             state,
             trace,
             dir,
             record_dir,
-            serial: 0,
+            pitch,
             cache: VecDeque::new(),
         }
     }
@@ -436,11 +438,13 @@ impl Audio {
             .is_some_and(|current| current.label == *label)
     }
     fn temp(&mut self, extension: &str) -> Result<TempFile, String> {
-        self.serial += 1;
+        // One counter for the whole process: the local and remote players
+        // share the directory, so per-player numbering would collide.
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
         let path = self.dir.join(format!(
             "{}-{}.{extension}",
             std::process::id(),
-            self.serial
+            SERIAL.fetch_add(1, Ordering::Relaxed) + 1
         ));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -632,7 +636,7 @@ impl Audio {
         let latest = self
             .resolved(job)
             .ok_or("state changed before composition")?;
-        let wav = pcm::compose(latest.label.as_deref(), &cue)?;
+        let wav = pcm::compose(latest.label.as_deref(), self.pitch, &cue)?;
         let temp = self.temp("play.wav")?;
         std::fs::write(&temp.0, &wav).map_err(|e| e.to_string())?;
         let path = if let Some(dir) = &self.record_dir {
