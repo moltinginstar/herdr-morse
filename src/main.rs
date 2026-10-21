@@ -1,5 +1,6 @@
 mod audio;
 mod engine;
+mod hconfig;
 mod pcm;
 #[cfg(unix)]
 mod stock;
@@ -204,6 +205,7 @@ fn run() -> Result<(), String> {
                 | "stop"
                 | "status"
                 | "doctor"
+                | "setup"
                 | "help"
                 | "--help"
                 | "-h"
