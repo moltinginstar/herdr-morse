@@ -1,4 +1,4 @@
-use crate::{PlayerTask, Trace, audio, engine, pcm};
+use crate::{PlayerTask, Trace, audio, engine, hconfig, pcm};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -9,9 +9,11 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RPC_TIMEOUT: Duration = Duration::from_millis(400);
+mod remote;
+
 const POLL: Duration = Duration::from_millis(500);
 const TTL: u64 = 5000;
 const GUARD_POLL: Duration = Duration::from_secs(2);
@@ -36,6 +38,7 @@ enum Mode {
     Identity,
 }
 
+#[derive(Clone)]
 struct Options {
     command: String,
     socket: PathBuf,
@@ -48,6 +51,15 @@ struct Options {
     trace: Option<PathBuf>,
     record: Option<PathBuf>,
     muted: HashSet<String>,
+    /// This machine's Herdr config; `None` skips the local sound check.
+    herdr_config: Option<PathBuf>,
+    /// False: letters only, no cues from this machine's watcher.
+    audio: bool,
+    /// Rank of the first letter, so machines sharing a sidebar differ.
+    label_offset: usize,
+    /// Also play cues for the agents on saved SSH machines.
+    remote_machines: bool,
+    machines_file: Option<PathBuf>,
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -67,6 +79,10 @@ struct Config {
     mute_agents: Option<Vec<String>>,
     event_log: Option<PathBuf>,
     record_dir: Option<PathBuf>,
+    audio: Option<bool>,
+    first_letter: Option<String>,
+    remote_machines: Option<bool>,
+    machines_file: Option<PathBuf>,
 }
 fn config_path() -> Option<PathBuf> {
     env_path("HERDR_MORSE_CONFIG_PATH")
@@ -125,6 +141,22 @@ fn load_config(opts: &mut Options) -> Result<(), String> {
     if let Some(muted) = config.mute_agents {
         opts.muted = muted.into_iter().collect();
     }
+    if let Some(value) = config.audio {
+        opts.audio = value;
+    }
+    if let Some(first) = config.first_letter {
+        if first.is_empty() || !first.bytes().all(|b| pcm::ALPHABET.as_bytes().contains(&b)) {
+            return Err(format!(
+                "first_letter {first:?}: use letters or digits from {}",
+                pcm::ALPHABET
+            ));
+        }
+        opts.label_offset = rank(&first);
+    }
+    if let Some(value) = config.remote_machines {
+        opts.remote_machines = value;
+    }
+    opts.machines_file = config.machines_file.map(|p| PathBuf::from(cue(p)));
     Ok(())
 }
 
@@ -153,6 +185,11 @@ fn options() -> Result<Options, String> {
         trace: None,
         record: None,
         muted: HashSet::from(["droid".to_owned()]),
+        herdr_config: Some(herdr_config_path()),
+        audio: true,
+        label_offset: 0,
+        remote_machines: true,
+        machines_file: None,
     };
     if matches!(
         opts.command.as_str(),
@@ -228,6 +265,24 @@ fn herdr_config_path() -> PathBuf {
             .unwrap_or_default()
             .join("herdr/config.toml")
     })
+}
+/// This machine's Herdr config as the Morse checks see it. A missing file
+/// means Herdr's defaults, which include native sound.
+fn local_config(path: PathBuf) -> (PathBuf, Result<hconfig::Report, String>) {
+    let report = match std::fs::read_to_string(&path) {
+        Ok(text) => hconfig::check(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => hconfig::check(""),
+        Err(e) => Err(e.to_string()),
+    };
+    (path, report)
+}
+/// A client on this machine reads this config, so sound left on here would
+/// play over the cues. Clients elsewhere still rest on the acknowledgement.
+fn local_sound_on(opts: &Options) -> Option<PathBuf> {
+    match local_config(opts.herdr_config.clone()?) {
+        (path, Ok(report)) if report.sound == hconfig::Sound::On => Some(path),
+        _ => None,
+    }
 }
 fn herdr_sort() -> Mode {
     let text = std::fs::read_to_string(herdr_config_path()).unwrap_or_default();
@@ -800,8 +855,6 @@ struct Pane {
 #[derive(Deserialize)]
 struct Snapshot {
     version: String,
-    #[serde(default)]
-    focused_pane_id: Option<String>,
     agents: Vec<PublicAgent>,
     panes: Vec<Pane>,
 }
@@ -861,6 +914,8 @@ struct Reconciler {
     lifetime: u64,
     revision: u64,
     run: String,
+    /// Watching another machine: its own plugin picks the letters.
+    listen: bool,
 }
 impl Reconciler {
     fn persistent(store: PathBuf) -> Self {
@@ -913,6 +968,7 @@ impl Reconciler {
             store: None,
             lifetime: 0,
             revision: 0,
+            listen: false,
             run: format!(
                 "{}-{}",
                 std::process::id(),
@@ -923,7 +979,12 @@ impl Reconciler {
             ),
         }
     }
-    fn assignments(&self, agents: &[PublicAgent], mode: Mode) -> Vec<(usize, String)> {
+    fn assignments(
+        &self,
+        agents: &[PublicAgent],
+        mode: Mode,
+        offset: usize,
+    ) -> Vec<(usize, String)> {
         let mut used: HashSet<usize> = agents
             .iter()
             .filter_map(|a| self.previous.get(&a.terminal_id).map(|o| o.slot))
@@ -967,11 +1028,14 @@ impl Reconciler {
                     });
                 (
                     slot,
-                    label(if mode == Mode::Identity {
-                        slot
-                    } else {
-                        position
-                    }),
+                    label(
+                        offset
+                            + if mode == Mode::Identity {
+                                slot
+                            } else {
+                                position
+                            },
+                    ),
                 )
             })
             .collect()
@@ -985,7 +1049,7 @@ impl Reconciler {
         state: &Mutex<engine::State>,
         trace: &Trace,
     ) -> Result<Vec<(String, String)>, String> {
-        self.reconcile_labeled(agents, baseline, opts, state, trace, None, None)
+        self.reconcile_labeled(agents, baseline, opts, state, trace, None)
     }
     fn reconcile_labeled(
         &mut self,
@@ -995,11 +1059,10 @@ impl Reconciler {
         state: &Mutex<engine::State>,
         trace: &Trace,
         metadata: Option<&Metadata>,
-        focused: Option<&str>,
     ) -> Result<Vec<(String, String)>, String> {
         self.revision += 1;
         let mut next = HashMap::new();
-        let assignments = self.assignments(agents, opts.mode);
+        let assignments = self.assignments(agents, opts.mode, opts.label_offset);
         let now = Instant::now();
         let mut projected = Vec::new();
         let mut notices = Vec::new();
@@ -1030,10 +1093,11 @@ impl Reconciler {
                 old.ok_or("missing instance")?.lifetime
             };
             labels.push((current.pane_id.clone(), assigned.clone()));
-            let enabled = !current
-                .agent
-                .as_ref()
-                .is_some_and(|a| opts.muted.contains(a));
+            let enabled = opts.audio
+                && !current
+                    .agent
+                    .as_ref()
+                    .is_some_and(|a| opts.muted.contains(a));
             projected.push(engine::Agent {
                 key: current.terminal_id.clone(),
                 endpoint: opts.socket.to_string_lossy().into(),
@@ -1041,9 +1105,13 @@ impl Reconciler {
                 agent: current.agent.clone(),
                 session: current.agent_session.clone(),
                 instance: Some(json!({"run":self.run,"lifetime":lifetime})),
-                label: metadata
-                    .is_none_or(|m| m.ready(&current.pane_id, &assigned, now))
-                    .then_some(assigned),
+                label: if self.listen {
+                    current.tokens.get("morse").cloned()
+                } else {
+                    metadata
+                        .is_none_or(|m| m.ready(&current.pane_id, &assigned, now))
+                        .then_some(assigned)
+                },
                 status: current.agent_status.clone(),
                 state_seq: current.state_change_seq,
                 online: true,
@@ -1060,12 +1128,13 @@ impl Reconciler {
                     && current.completion_seq.is_some()
                     && current.completion_seq != old.agent.completion_seq
                     && current.state_change_seq > old.agent.state_change_seq;
-                // Native Herdr skips the Finished cue for the pane being looked at.
-                let watched =
-                    done && opts.suppress_focused_done && focused == Some(current.pane_id.as_str());
+                // Herdr marks a finish as seen, and reports it as idle rather
+                // than done, when it happened in the active tab of a focused
+                // terminal: the same test native Herdr uses to skip its sound.
+                let watched = done && opts.suppress_focused_done && current.agent_status == "idle";
                 if watched {
                     trace.event(
-                        json!({"event":"stock_done_suppressed_focused","pane_id":current.pane_id,"focused":focused}),
+                        json!({"event":"stock_done_suppressed_seen","pane_id":current.pane_id}),
                     );
                 }
                 if request || (done && !watched) {
@@ -1159,9 +1228,9 @@ fn metadata(path: &Path, pane: &str, value: Option<&str>) -> Result<(), String> 
 /// present agents in exactly the order the labels were assigned.
 fn set_view(path: &Path, mode: Mode) -> Result<(), String> {
     let label = match mode {
-        Mode::Grouped => "morse grouped",
-        Mode::Priority => "morse priority",
-        Mode::Identity => "morse identity",
+        Mode::Grouped => "grouped",
+        Mode::Priority => "priority",
+        Mode::Identity => "by letter",
     };
     let result = rpc(
         path,
@@ -1464,12 +1533,21 @@ fn ensure_watch(opts: &Options) -> Result<(), String> {
         println!("{}", json!({"stopped_by_user":true,"started":false}));
         return Ok(());
     }
-    if !opts.acknowledged {
+    if opts.audio && !opts.acknowledged {
+        notify_refusal(opts);
         return Err(
             "ensure-watch refused: first acknowledge native sound disabled in morse.json".into(),
         );
     }
+    if let Some(path) = local_sound_on(opts).filter(|_| opts.audio) {
+        notify_refusal(opts);
+        return Err(format!(
+            "ensure-watch refused: Herdr's own sounds are on in {}",
+            path.display()
+        ));
+    }
     let base = endpoint_key(&opts.socket);
+    let _ = std::fs::remove_file(refusal_marker(opts));
     let ensure = lockfile(&opts.state.join(format!("{base}.ensure.lock")))?;
     match ensure.try_lock() {
         Ok(()) => {}
@@ -1523,11 +1601,124 @@ fn ensure_watch(opts: &Options) -> Result<(), String> {
     }
 }
 
+/// Make this machine's Herdr config ready for Morse and acknowledge it:
+/// native sound off, `$morse` in every Agent row layout, after a backup.
+fn setup(opts: &Options) -> Result<(), String> {
+    let path = herdr_config_path();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let edited = hconfig::setup(&text).map_err(|e| {
+        format!(
+            "{} needs a manual edit ({e}): set [ui.sound] enabled = false and add \"$morse\" after \"state_icon\" in every Agent row layout",
+            path.display()
+        )
+    })?;
+    let mut backup = None;
+    if edited != text {
+        let managed = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
+        if managed {
+            let proposed = opts.state.join("config.toml.proposed");
+            std::fs::write(&proposed, &edited).map_err(|e| e.to_string())?;
+            return Err(format!(
+                "{} is a symlink, probably managed elsewhere; apply the edits from {} where it is defined",
+                path.display(),
+                proposed.display()
+            ));
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        if !text.is_empty() {
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let to = path.with_extension(format!("toml.morse-backup-{secs}"));
+            std::fs::write(&to, &text).map_err(|e| e.to_string())?;
+            backup = Some(to);
+        }
+        std::fs::write(&path, &edited).map_err(|e| e.to_string())?;
+    }
+    let morse = config_path().ok_or("no plugin config dir (HERDR_PLUGIN_CONFIG_DIR)")?;
+    let mut config = match std::fs::read(&morse) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+            .map_err(|e| format!("{}: {e}", morse.display()))?,
+        Err(_) => json!({}),
+    };
+    let object = config
+        .as_object_mut()
+        .ok_or_else(|| format!("{} is not a JSON object", morse.display()))?;
+    object.insert("native_sound_disabled".into(), json!(true));
+    // The finish message promises a start on the next agent change, which
+    // only the autostart hooks deliver; keep an explicit opt-out.
+    let autostart = object
+        .entry("autostart")
+        .or_insert(json!(true))
+        .as_bool()
+        .unwrap_or(false);
+    if let Some(parent) = morse.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&morse, format!("{config:#}\n")).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(refusal_marker(opts));
+    let start = if autostart {
+        "Morse starts with the next agent change."
+    } else {
+        "autostart is off in morse.json, so run the watch action to start Morse."
+    };
+    let body = if edited == text {
+        format!("Your config was already set. {start}")
+    } else {
+        format!("Choose \"reload config\" in the Herdr menu to apply it. {start}")
+    };
+    let _ = rpc(
+        &opts.socket,
+        "notification.show",
+        json!({"title":"Morse is set up","body":body,"sound":"none"}),
+    );
+    println!(
+        "{}",
+        json!({"config":path,"changed":edited != text,"backup":backup,"morse_config":morse})
+    );
+    Ok(())
+}
+
+fn refusal_marker(opts: &Options) -> PathBuf {
+    opts.state
+        .join(format!("{}.refusal-shown", endpoint_key(&opts.socket)))
+}
+
+// Agent events retry ensure-watch constantly, so explain the refusal on
+// screen once per server rather than on every status change.
+fn notify_refusal(opts: &Options) {
+    let marker = refusal_marker(opts);
+    if marker.exists() || std::fs::create_dir_all(&opts.state).is_err() {
+        return;
+    }
+    let body = "Turn off Herdr's own sounds ([ui.sound] enabled = false), then add {\"native_sound_disabled\": true} to morse.json. See the herdr-morse README.";
+    let shown = rpc(
+        &opts.socket,
+        "notification.show",
+        json!({"title":"Morse cues are off","body":body,"sound":"none"}),
+    );
+    if shown.is_ok() {
+        let _ = std::fs::write(marker, b"");
+    }
+}
+
 fn watch(opts: &Options) -> Result<(), String> {
-    if !opts.acknowledged {
+    if opts.audio && !opts.acknowledged {
         return Err("refusing audio: set [ui.sound] enabled=false on EVERY attached client, then pass --native-sound-disabled or HERDR_MORSE_NATIVE_SOUND_DISABLED=1. Stock cannot verify client-local configuration; this is your explicit acknowledgement, not automatic detection".into());
     }
-    if audio::player().is_none() {
+    if let Some(path) = local_sound_on(opts).filter(|_| opts.audio) {
+        return Err(format!(
+            "refusing audio: Herdr's own sounds are on in {}; set [ui.sound] enabled = false or run the setup action",
+            path.display()
+        ));
+    }
+    if opts.audio && audio::player().is_none() {
         return Err(if cfg!(target_os = "macos") {
             "missing /usr/bin/afplay".into()
         } else {
@@ -1578,6 +1769,7 @@ fn watch(opts: &Options) -> Result<(), String> {
             signal(15, interrupted as *const () as usize),
         )
     };
+    let _remotes = remote::Remotes::start(opts, &trace);
     let mut reconciler = Reconciler::persistent(
         opts.state
             .join(format!("{}.identity.json", endpoint_key(&opts.socket))),
@@ -1696,7 +1888,7 @@ fn watch(opts: &Options) -> Result<(), String> {
                     let labels = snap
                         .agents
                         .iter()
-                        .zip(reconciler.assignments(&snap.agents, opts.mode))
+                        .zip(reconciler.assignments(&snap.agents, opts.mode, opts.label_offset))
                         .map(|(a, (_, label))| (a.pane_id.clone(), label))
                         .collect();
                     metadata_state.sync(labels, &snap, Instant::now());
@@ -1729,7 +1921,6 @@ fn watch(opts: &Options) -> Result<(), String> {
                         &state,
                         &trace,
                         Some(&metadata_state),
-                        snap.focused_pane_id.as_deref(),
                     )?;
                     baseline = false;
                     let degraded = metadata_state.degraded(Instant::now());
@@ -1803,7 +1994,7 @@ pub fn run() -> Result<(), String> {
     }
     if matches!(opts.command.as_str(), "help" | "--help" | "-h") {
         println!(
-            "herdr-morse watch|ensure-watch|restart|stop|status|doctor [--socket PATH] [--state-dir PATH] [--mode auto|spaces|priority|identity] [--native-sound-disabled] [--done-cue PATH] [--request-cue PATH] [--global-cue PATH] [--event-log PATH] [--record-dir PATH] [--mute-agent NAME] [--include-droid]\nwatch/restart stay foreground. HERDR_SOCKET_PATH required; HERDR_PLUGIN_STATE_DIR shared by actions. HERDR_MORSE_MODE sets mode. HERDR_MORSE_NATIVE_SOUND_DISABLED=1 acknowledges disabling native audio on every client. See README for setup and stock API gaps."
+            "herdr-morse watch|ensure-watch|restart|stop|status|doctor|setup [--socket PATH] [--state-dir PATH] [--mode auto|spaces|priority|identity] [--native-sound-disabled] [--done-cue PATH] [--request-cue PATH] [--global-cue PATH] [--event-log PATH] [--record-dir PATH] [--mute-agent NAME] [--include-droid]\nwatch/restart stay foreground. HERDR_SOCKET_PATH required; HERDR_PLUGIN_STATE_DIR shared by actions. HERDR_MORSE_MODE sets mode. HERDR_MORSE_NATIVE_SOUND_DISABLED=1 acknowledges disabling native audio on every client. See README for setup and stock API gaps."
         );
         return Ok(());
     }
@@ -1831,19 +2022,38 @@ pub fn run() -> Result<(), String> {
             control(&opts, true)
         }
         "status" => control(&opts, false),
+        "setup" => setup(&opts),
         "doctor" => {
             let snap = snapshot(&opts.socket)?;
+            let (config_path, config) = local_config(herdr_config_path());
+            let (local_sound, missing) = match &config {
+                Ok(r) => (
+                    json!(if r.sound == hconfig::Sound::Off {
+                        "off"
+                    } else {
+                        "on"
+                    }),
+                    json!(
+                        r.layouts
+                            .iter()
+                            .filter(|l| !l.has_morse)
+                            .map(|l| &l.name)
+                            .collect::<Vec<_>>()
+                    ),
+                ),
+                Err(e) => (json!(format!("unreadable: {e}")), json!(null)),
+            };
             println!(
                 "{}",
                 json!({"stock_version":snap.version,"agents":snap.agents.len(),"socket":opts.socket,"state_dir":opts.state,
                 "herdr_bin_path":env_path("HERDR_BIN_PATH"),"transport":"public Unix JSON socket; no Herdr CLI subprocess",
                 "autostart":opts.autostart,"event_log":opts.trace,"record_dir":opts.record,
-                "native_audio_acknowledged_not_verified":opts.acknowledged,"native_audio_requirement":"[ui.sound] enabled=false on EVERY attached local/remote client; stock cannot inspect client config",
+                "native_audio_acknowledged_not_verified":opts.acknowledged,"herdr_config":config_path,"native_sound_in_local_config":local_sound,"layouts_missing_morse":missing,"native_audio_requirement":"[ui.sound] enabled=false on EVERY attached local/remote client; stock cannot inspect client config",
                 "player":audio::player().map(|(p, _)| p),"decoder_for_non_wav_cues":audio::decoder(),
                 "cue_candidates_done":opts.cues.paths(engine::Kind::Done),"cue_candidates_request":opts.cues.paths(engine::Kind::Request),
                 "mode":format!("{:?}", opts.mode).to_lowercase(),"suppress_focused_done":opts.suppress_focused_done,
                 "sidebar_requirement":"put $morse after the state icon in the first expanded Agent row AND every rows_by_agent override; row order is enforced by the plugin's agent view",
-                "gaps":["outer-terminal focus unobservable: done is suppressed for the server-focused pane even when the terminal window is unfocused","labels are per server; agents from several machines in one client can share a label","remote servers need a watcher on that machine","native sound guard is explicit user acknowledgement, not config verification"]})
+                "gaps":["labels are per server; agents from several machines in one client can share a label","remote servers need a watcher on that machine","native sound guard is explicit user acknowledgement, not config verification"]})
             );
             Ok(())
         }
@@ -1879,6 +2089,11 @@ mod tests {
             trace: None,
             record: None,
             muted: HashSet::new(),
+            herdr_config: None,
+            audio: true,
+            label_offset: 0,
+            remote_machines: false,
+            machines_file: None,
         }
     }
     fn state() -> Mutex<engine::State> {
@@ -1946,7 +2161,6 @@ mod tests {
             status.valid = true;
         }
         let snap = Snapshot {
-            focused_pane_id: None,
             version: "0.9.5".into(),
             agents: vec![agent("terminal", "w1:p1", 1, "idle", None)],
             panes: vec![Pane {
@@ -2005,6 +2219,78 @@ mod tests {
         assert!(pcm::valid_label(&label(16_383)));
     }
     #[test]
+    fn first_letter_offsets_the_whole_range() {
+        let (mut r, s, mut o, t) = (
+            Reconciler::new(),
+            state(),
+            opts(),
+            Trace::new(None).unwrap(),
+        );
+        o.label_offset = rank("N");
+        let agents = [
+            agent("a", "w1:p1", 1, "idle", None),
+            agent("b", "w1:p2", 2, "idle", None),
+        ];
+        assert_eq!(
+            r.reconcile(&agents, true, &o, &s, &t).unwrap(),
+            vec![("w1:p1".into(), "N".into()), ("w1:p2".into(), "O".into())]
+        );
+    }
+    #[test]
+    fn audio_off_keeps_letters_and_plays_nothing() {
+        let (mut r, s, mut o, t) = (
+            Reconciler::new(),
+            state(),
+            opts(),
+            Trace::new(None).unwrap(),
+        );
+        o.audio = false;
+        r.reconcile(&[agent("t", "w1:p1", 1, "working", None)], true, &o, &s, &t)
+            .unwrap();
+        let labels = r
+            .reconcile(
+                &[agent("t", "w1:p1", 9, "blocked", None)],
+                false,
+                &o,
+                &s,
+                &t,
+            )
+            .unwrap();
+        assert_eq!(labels[0].1, "A");
+        assert!(engine::lock(&s).queue.is_empty());
+    }
+    #[test]
+    fn a_listener_plays_the_letter_the_remote_shows() {
+        let (mut r, s, o, t) = (
+            Reconciler::new(),
+            state(),
+            opts(),
+            Trace::new(None).unwrap(),
+        );
+        r.listen = true;
+        let mut lettered = agent("t", "w1:p1", 1, "working", None);
+        lettered.tokens.insert("morse".into(), "K".into());
+        let plain = agent("u", "w1:p2", 1, "working", None);
+        r.reconcile(&[lettered.clone(), plain.clone()], true, &o, &s, &t)
+            .unwrap();
+        lettered.state_change_seq = 5;
+        lettered.agent_status = "blocked".into();
+        r.reconcile(&[lettered, plain.clone()], false, &o, &s, &t)
+            .unwrap();
+        let state = engine::lock(&s);
+        let job = state.queue.front().unwrap().clone();
+        assert_eq!(state.resolve(&job).unwrap().label.as_deref(), Some("K"));
+        drop(state);
+        let mut plain = plain;
+        plain.state_change_seq = 6;
+        plain.agent_status = "blocked".into();
+        engine::lock(&s).queue.clear();
+        r.reconcile(&[plain], false, &o, &s, &t).unwrap();
+        let state = engine::lock(&s);
+        let job = state.queue.front().unwrap().clone();
+        assert_eq!(state.resolve(&job).unwrap().label, None);
+    }
+    #[test]
     fn app_global_sequence_gaps_and_completion_evidence() {
         let (mut r, s, o, t) = (
             Reconciler::new(),
@@ -2030,7 +2316,7 @@ mod tests {
         r.reconcile(&[agent("t", "w1:p1", 104, "idle", None)], false, &o, &s, &t)
             .unwrap();
         assert!(engine::lock(&s).queue.is_empty());
-        let done = agent("t", "w1:p1", 220, "idle", Some(220));
+        let done = agent("t", "w1:p1", 220, "done", Some(220));
         r.reconcile(std::slice::from_ref(&done), false, &o, &s, &t)
             .unwrap();
         r.reconcile(&[done], false, &o, &s, &t).unwrap();
@@ -2065,7 +2351,7 @@ mod tests {
         r.reconcile(&[], false, &o, &s, &t).unwrap();
         let labels = r
             .reconcile(
-                &[agent("replacement", "w2:p7", 800, "idle", Some(800))],
+                &[agent("replacement", "w2:p7", 800, "done", Some(800))],
                 false,
                 &o,
                 &s,
@@ -2233,7 +2519,6 @@ mod tests {
     }
     fn public_snapshot(agents: Vec<PublicAgent>) -> Snapshot {
         Snapshot {
-            focused_pane_id: None,
             version: "fixture".into(),
             panes: agents
                 .iter()
@@ -2372,7 +2657,7 @@ mod tests {
         wait_until(|| guard.latest.lock().unwrap().valid);
         assert_eq!(guard.latest.lock().unwrap().epoch, epoch);
         r.reconcile(
-            &[agent("t", "w1:p1", 200, "idle", Some(200))],
+            &[agent("t", "w1:p1", 200, "done", Some(200))],
             true,
             &o,
             &state,
@@ -2423,17 +2708,17 @@ mod tests {
         assert!(!m.ready("w1:p1", "A", Instant::now()));
         assert!(m.ready("w1:p2", "B", Instant::now()));
         let (mut r, s, o) = (Reconciler::new(), state(), opts());
-        r.reconcile_labeled(&snap.agents, true, &o, &s, &trace, Some(&m), None)
+        r.reconcile_labeled(&snap.agents, true, &o, &s, &trace, Some(&m))
             .unwrap();
         snap.agents[0].agent_status = "blocked".into();
         snap.agents[0].state_change_seq = 90;
-        snap.agents[1].agent_status = "idle".into();
+        snap.agents[1].agent_status = "done".into();
         snap.agents[1].state_change_seq = 104;
         snap.agents[1].completion_seq = Some(104);
         snap.agents[1].tokens.insert("morse".into(), "B".into());
         m.sync(labels, &snap, Instant::now());
         assert_eq!(m.panes["w1:p1"].next_attempt, retry);
-        r.reconcile_labeled(&snap.agents, false, &o, &s, &trace, Some(&m), None)
+        r.reconcile_labeled(&snap.agents, false, &o, &s, &trace, Some(&m))
             .unwrap();
         let state = engine::lock(&s);
         assert_eq!(state.queue.len(), 2);
@@ -2482,7 +2767,7 @@ mod tests {
         let mut m = Metadata::default();
         m.sync(labels, &snap, Instant::now());
         let (mut r, s, o) = (Reconciler::new(), state(), opts());
-        r.reconcile_labeled(&snap.agents, true, &o, &s, &trace, Some(&m), None)
+        r.reconcile_labeled(&snap.agents, true, &o, &s, &trace, Some(&m))
             .unwrap();
         for count in 1..=2 {
             let start = Instant::now();
@@ -2493,7 +2778,7 @@ mod tests {
                 count
             );
             let updated = snapshot(&path).unwrap();
-            r.reconcile_labeled(&updated.agents, false, &o, &s, &trace, Some(&m), None)
+            r.reconcile_labeled(&updated.agents, false, &o, &s, &trace, Some(&m))
                 .unwrap();
             assert_eq!(engine::lock(&s).queue.len(), 1);
             assert_eq!(
@@ -2541,7 +2826,6 @@ mod tests {
             },
         );
         let snap = Snapshot {
-            focused_pane_id: None,
             version: "fixture".into(),
             agents: Vec::new(),
             panes: vec![Pane {
@@ -2570,7 +2854,7 @@ mod tests {
                 .collect(),
         );
         let r = Reconciler::new();
-        let assignments = r.assignments(&snap.agents, Mode::Identity);
+        let assignments = r.assignments(&snap.agents, Mode::Identity, 0);
         assert_eq!(
             assignments
                 .iter()
@@ -2657,60 +2941,61 @@ mod tests {
         assert_eq!(labels["w1:p1"], "E");
     }
     #[test]
-    fn done_for_the_focused_pane_is_suppressed_but_request_is_not() {
-        let (mut r, s, o, t) = (
-            Reconciler::new(),
-            state(),
-            opts(),
-            Trace::new(None).unwrap(),
-        );
-        r.reconcile_labeled(
-            &[agent("t", "w1:p1", 7, "working", None)],
-            true,
+    fn done_is_skipped_only_for_a_finish_herdr_saw() {
+        let (o, t) = (opts(), Trace::new(None).unwrap());
+        // Seen: Herdr reports the finish as idle, so Done is skipped, but a
+        // later request still plays.
+        let (mut r, s) = (Reconciler::new(), state());
+        r.reconcile(&[agent("t", "w1:p1", 7, "working", None)], true, &o, &s, &t)
+            .unwrap();
+        r.reconcile(
+            &[agent("t", "w1:p1", 20, "idle", Some(20))],
+            false,
             &o,
             &s,
             &t,
-            None,
-            Some("w1:p1"),
         )
         .unwrap();
-        let done = agent("t", "w1:p1", 20, "idle", Some(20));
-        r.reconcile_labeled(&[done], false, &o, &s, &t, None, Some("w1:p1"))
-            .unwrap();
         assert!(engine::lock(&s).queue.is_empty());
-        r.reconcile_labeled(
+        r.reconcile(
             &[agent("t", "w1:p1", 30, "blocked", None)],
             false,
             &o,
             &s,
             &t,
-            None,
-            Some("w1:p1"),
         )
         .unwrap();
         assert_eq!(
             engine::lock(&s).queue.front().unwrap().kind,
             engine::Kind::Request
         );
+        // Unseen: another tab, or the terminal window was not focused.
         let (mut r, s) = (Reconciler::new(), state());
-        r.reconcile_labeled(
-            &[agent("t", "w1:p1", 7, "working", None)],
-            true,
+        r.reconcile(&[agent("t", "w1:p1", 7, "working", None)], true, &o, &s, &t)
+            .unwrap();
+        r.reconcile(
+            &[agent("t", "w1:p1", 20, "done", Some(20))],
+            false,
             &o,
             &s,
             &t,
-            None,
-            Some("w1:p2"),
         )
         .unwrap();
-        r.reconcile_labeled(
+        assert_eq!(
+            engine::lock(&s).queue.front().unwrap().kind,
+            engine::Kind::Done
+        );
+        // With suppression off, a seen finish plays too.
+        let (mut r, s, mut o) = (Reconciler::new(), state(), opts());
+        o.suppress_focused_done = false;
+        r.reconcile(&[agent("t", "w1:p1", 7, "working", None)], true, &o, &s, &t)
+            .unwrap();
+        r.reconcile(
             &[agent("t", "w1:p1", 20, "idle", Some(20))],
             false,
             &o,
             &s,
             &t,
-            None,
-            Some("w1:p2"),
         )
         .unwrap();
         assert_eq!(
@@ -2780,12 +3065,12 @@ mod tests {
             assert_eq!(request["method"], "agent.view.set");
             assert_eq!(
                 request["params"],
-                json!({"source":SOURCE,"label":"morse priority","sort":[{"field":{"token":RANK},"order":"asc"}]})
+                json!({"source":SOURCE,"label":"priority","sort":[{"field":{"token":RANK},"order":"asc"}]})
             );
             writeln!(
                 socket,
                 "{}",
-                json!({"id":"morse","result":{"type":"agent_view","active":true,"source":SOURCE,"label":"morse priority"}})
+                json!({"id":"morse","result":{"type":"agent_view","active":true,"source":SOURCE,"label":"priority"}})
             )
             .unwrap();
         });

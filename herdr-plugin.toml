@@ -50,6 +50,11 @@ title = "Morse watcher status"
 command = ["target/release/herdr-morse", "status"]
 
 [[actions]]
+id = "setup"
+title = "Set up Morse: turn off Herdr's own sounds and add $morse to the sidebar"
+command = ["target/release/herdr-morse", "setup"]
+
+[[actions]]
 id = "doctor"
 title = "Check Morse stock setup"
 command = ["target/release/herdr-morse", "doctor"]
