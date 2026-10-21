@@ -1,0 +1,101 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # The tests play real cues, so Linux needs a sound server (with no
+      # speakers, a null sink) and ffmpeg for the decoder tests.
+      - name: sound server
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends pulseaudio pulseaudio-utils ffmpeg
+          pulseaudio -D --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=ci
+          pactl set-default-sink ci
+      - run: cargo test --locked
+
+  install:
+    # build.sh installs a release helper when that release was built from
+    # exactly this source, and builds with cargo otherwise. Serve a fake
+    # release from disk and check each path without cargo on PATH.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sh -n build.sh
+      - name: fake release
+        run: |
+          set -eu
+          cargo build --release --locked
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' herdr-plugin.toml)"
+          release="$RUNNER_TEMP/releases/v$version"
+          mkdir -p "$release"
+          cp target/release/herdr-morse "$release/herdr-morse-linux-x86_64"
+          sh build.sh --source-hash > "$release/SOURCE.sha256"
+          (cd "$release" && sha256sum herdr-morse-* > SHA256SUMS)
+          rm -rf target
+          echo "release=$release" >> "$GITHUB_ENV"
+          echo "HERDR_MORSE_RELEASES=file://$RUNNER_TEMP/releases" >> "$GITHUB_ENV"
+      - name: a matching release installs without cargo
+        run: |
+          set -eu
+          env PATH=/usr/bin:/bin sh build.sh | tee install.log
+          grep -q "from release" install.log
+          ./target/release/herdr-morse help > /dev/null
+          rm -rf target
+      - name: a tampered helper is refused
+        run: |
+          set -eu
+          printf x >> "$release/herdr-morse-linux-x86_64"
+          if env PATH=/usr/bin:/bin sh build.sh 2> install.log; then exit 1; fi
+          grep -q "does not match its SHA256SUMS" install.log
+          test ! -e target/release/herdr-morse
+      - name: a release of other source is refused
+        run: |
+          set -eu
+          (cd "$release" && sha256sum herdr-morse-* > SHA256SUMS)
+          echo 0000 > "$release/SOURCE.sha256"
+          if env PATH=/usr/bin:/bin sh build.sh 2> install.log; then exit 1; fi
+          grep -q "cargo is not on PATH" install.log
+          test ! -e target/release/herdr-morse
+
+  released:
+    # A reminder, not a gate: main has source changes no release covers
+    # until the next tag, and installs build those with cargo.
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: main's source has a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' herdr-plugin.toml)"
+          released="$(gh release download "v$version" --pattern SOURCE.sha256 --output - 2>/dev/null || true)"
+          if [ "$released" != "$(sh build.sh --source-hash)" ]; then
+            echo "::warning::main's source differs from release v$version; bump the version and tag a release"
+            exit 1
+          fi

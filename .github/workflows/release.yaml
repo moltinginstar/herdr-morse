@@ -1,0 +1,121 @@
+name: release
+
+# Push a signed tag vX.Y.Z whose version matches herdr-plugin.toml and
+# Cargo.toml. This builds the helper for every platform and publishes it, so
+# installs of that source need no Rust.
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: the tag matches the plugin and crate versions
+        run: |
+          set -eu
+          tag="${GITHUB_REF_NAME#v}"
+          plugin="$(sed -n 's/^version = "\(.*\)"$/\1/p' herdr-plugin.toml)"
+          crate="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          echo "tag $tag, herdr-plugin.toml $plugin, Cargo.toml $crate"
+          test "$tag" = "$plugin" && test "$tag" = "$crate"
+
+  build:
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - platform: macos-universal
+            os: macos-latest
+            targets: aarch64-apple-darwin, x86_64-apple-darwin
+          - platform: linux-x86_64
+            os: ubuntu-latest
+            targets: x86_64-unknown-linux-musl
+          - platform: linux-aarch64
+            os: ubuntu-24.04-arm
+            targets: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+      - name: musl
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends musl-tools
+      - name: build
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          set -eu
+          out="dist/herdr-morse-$PLATFORM"
+          mkdir dist
+          set --
+          for target in $(echo "$TARGETS" | tr ',' ' '); do
+            cargo build --release --locked --target "$target"
+            set -- "$@" "target/$target/release/herdr-morse"
+          done
+          if [ "$#" -gt 1 ]; then lipo -create -output "$out" "$@"; else cp "$1" "$out"; fi
+          file "$out"
+          "./$out" help > /dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: checksums
+        run: |
+          set -eu
+          sh build.sh --source-hash > dist/SOURCE.sha256
+          (cd dist && sha256sum herdr-morse-* > SHA256SUMS)
+          cat dist/SOURCE.sha256 dist/SHA256SUMS
+      # Build provenance is only free on public repositories.
+      - uses: actions/attest-build-provenance@v3
+        if: ${{ !github.event.repository.private }}
+        with:
+          subject-path: dist/herdr-morse-*
+      # Upload to a draft and publish last: with release immutability on,
+      # the files are locked once the release is published.
+      - name: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes dist/*
+          gh release edit "$GITHUB_REF_NAME" --draft=false
+
+  # Installs the release the way a user would: no cargo, straight from GitHub.
+  install:
+    needs: publish
+    # Release files of a private repository need a login to download.
+    if: ${{ !github.event.repository.private }}
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -eu
+          env PATH=/usr/bin:/bin sh build.sh | tee install.log
+          grep -q "from release $GITHUB_REF_NAME" install.log
+          ./target/release/herdr-morse help > /dev/null
