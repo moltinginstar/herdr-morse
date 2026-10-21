@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, next]
   pull_request:
 
 jobs:
@@ -24,6 +24,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # The tests play real cues, so Linux needs a sound server (with no
+      # speakers, a null sink) and ffmpeg for the decoder tests.
+      - name: sound server
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends pulseaudio pulseaudio-utils ffmpeg
+          pulseaudio -D --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=ci
+          pactl set-default-sink ci
       - run: cargo test --locked
 
   prebuilt:

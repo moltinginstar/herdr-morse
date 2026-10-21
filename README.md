@@ -3,16 +3,16 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![CI](https://github.com/moltinginstar/herdr-morse/actions/workflows/ci.yml/badge.svg)](https://github.com/moltinginstar/herdr-morse/actions/workflows/ci.yml)
 
-herdr-morse gives each of your [Herdr](https://herdr.dev) agents a letter, shows it in the sidebar, and taps that letter in Morse code before the agent's sounds. When something beeps, you know which agent it was without looking: `·−` and then the done chime means agent A finished, `−···` and then the request chime means agent B needs you.
+herdr-morse gives each of your [Herdr](https://herdr.dev) agents a letter and taps it in Morse code before the agent's sounds. When something beeps, you know who it was without looking: `•−` and then the done chime means agent A finished; `−•••` and then the request chime means agent B needs you.
 
-Letters follow the sidebar from top to bottom (A, B, C, …, Z, 0–9, AA, …), so the first agent you see is always A.
+Letters follow the sidebar from top to bottom (A, B, C, …, Z, 0–9, AA, …), and the sidebar shows each agent's code next to its status dot. Agents on your other machines tap on a different note, so you can also tell which machine it was by ear.
 
 ## Requirements
 
 - Herdr 0.9.5 or newer, on macOS or Linux
 - A sound player: `afplay` on macOS (built in); `paplay`, `pw-play`, `aplay` or `ffplay` on Linux
 
-Ready-made helpers are included for macOS (Apple silicon and Intel) and Linux (arm64 and x86_64), so you don't need Rust. On any other system it builds from source, which needs Rust 1.89 or newer.
+Ready-made helpers are included for macOS (Apple silicon and Intel) and Linux (arm64 and x86_64). Anywhere else it builds from source, which needs Rust 1.89 or newer.
 
 ## Installation
 
@@ -21,83 +21,101 @@ herdr plugin install moltinginstar/herdr-morse
 herdr plugin action invoke herdr.morse.setup
 ```
 
-`setup` makes two changes to this computer's Herdr config, after saving a backup next to it:
+`setup` saves a backup of your Herdr config and then makes two changes to it:
 
-- It turns off Herdr's own sounds (`[ui.sound] enabled = false`), so you never hear a sound twice.
-- It adds the letter to the sidebar, right after the status dot: `["state_icon", "$morse", "machine", "workspace", "tab"]`.
+- It turns off Herdr's own sounds (`[ui.sound] enabled = false`), so you never hear a sound twice. herdr-morse plays the same sounds.
+- It adds the code to the sidebar, right after the status dot: `["state_icon", "$morse", "machine", "workspace", "tab"]`.
 
-Then choose "reload config" in the Herdr menu. Morse starts with the next agent change, and starts again by itself whenever the Herdr server does.
+Then choose "reload config" in the Herdr menu. Morse starts with the next agent change, and again whenever the Herdr server starts.
 
-If your config is a symlink, for example one managed by home-manager, `setup` won't touch it. It saves the edited file in the plugin's state folder and tells you where, so you can make the same change where the config really lives. To check your setup at any time:
+If your config is read-only, for example because a Nix module generates it, `setup` leaves it alone, tells you the two changes to make where it's defined, and saves an edited copy for reference. If it's a link, `setup` edits the file it points to.
+
+If nothing happens:
 
 ```bash
 herdr plugin action invoke herdr.morse.doctor
 ```
 
-## Using it
-
-You don't need to do anything once it's running. Herdr's own rules for sounds still apply:
-
-- **Request** (the agent is waiting for you) always plays.
-- **Done** plays unless you already saw the agent finish: you were on its tab and the terminal window was focused. In a different tab, or in another app, you hear it.
-
-Other actions: `status`, `stop` (stays stopped until you start it again or the Herdr server restarts), `restart` and `watch`, all as `herdr plugin action invoke herdr.morse.<action>`.
-
 ## Configuration
 
-Settings live in `morse.json` in the plugin's config folder (normally `~/.config/herdr/plugins/config/herdr.morse/morse.json`). `setup` creates it. Changes apply within a second, without a restart.
+Settings live in `morse.json` in the plugin's config folder (normally `~/.config/herdr/plugins/config/herdr.morse/morse.json`), which `setup` creates. Changes apply within a second.
 
 ```json
 {
   "native_sound_disabled": true,
   "autostart": true,
-  "mode": "auto",
+  "mode": "position",
+  "sidebar": "code",
   "mute_agents": ["droid"]
 }
 ```
 
-| Setting                 | Description                                                                                                                   |
-| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `native_sound_disabled` | Your promise that Herdr's own sounds are off. Morse won't play anything without it. `setup` sets it.                          |
-| `autostart`             | Start Morse with the Herdr server and with the first agent (default: off; `setup` turns it on)                                |
-| `mode`                  | How letters are ordered: `auto` follows Herdr's sidebar sort setting, `grouped`, `priority` or `identity` (default: `auto`)   |
-| `suppress_focused_done` | Skip Done when you saw the agent finish, like Herdr does (default: `true`)                                                   |
-| `mute_agents`           | Agent types that never make a sound (default: `["droid"]`; `[]` mutes none)                                                   |
-| `done_cue`              | Your own sound file for Done (path relative to `morse.json`)                                                                  |
-| `request_cue`           | Your own sound file for Request                                                                                               |
-| `global_cue`            | One sound file for both, unless the two above are set                                                                         |
-| `first_letter`          | Where the letters start, e.g. `"K"`. Use it on a remote machine so its letters don't clash with yours (default: `"A"`)        |
-| `audio`                 | `false` shows letters but plays nothing. Use it on a remote machine you only reach over SSH (default: `true`)                |
-| `remote_machines`       | Play the cues of agents on your saved remote machines on this computer (default: `true`)                                      |
-| `machines_file`         | A different machines list to use instead of Herdr's own                                                                       |
+| Setting                 | Description                                                                                                              |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `native_sound_disabled` | Your promise that Herdr's own sounds are off. Morse plays nothing without it; `setup` sets it                            |
+| `autostart`             | Start with the Herdr server and with the first agent (default: off; `setup` turns it on)                                 |
+| `mode`                  | `position`: letters follow the sidebar from top to bottom. `identity`: each agent keeps its letter (default: `position`) |
+| `sidebar`               | `code` shows dots and dashes (`•−`); `letter` shows the letter (`A`) (default: `code`)                                   |
+| `suppress_focused_done` | Skip Done when you watched the agent finish, like Herdr does (default: `true`)                                           |
+| `mute_agents`           | Agent types that never make a sound (default: `["droid"]`)                                                               |
+| `done_cue`              | Your own sound file for Done (path relative to `morse.json`)                                                             |
+| `request_cue`           | Your own sound file for Request                                                                                          |
+| `global_cue`            | One sound file for both, unless the two above are set                                                                    |
+| `audio`                 | `false` labels agents but plays nothing (default: `true`)                                                                |
+| `remote_machines`       | Label and play the agents on your saved remote machines (default: `true`)                                                |
+| `machines_file`         | A machines list to use instead of Herdr's own                                                                            |
 
-In `identity` mode an agent keeps its letter for as long as it lives, even when the sidebar reorders; a resumed Claude session gets its old letter back.
+Herdr's rules for when a sound plays still apply: Request always plays, and Done plays unless you were looking at the agent's tab, in a focused terminal, when it finished.
+
+In `identity` mode an agent keeps its letter for as long as it lives, even when an agent above it closes, so the letters can read out of order. A resumed Claude session gets its old letter back.
 
 ## Remote machines
 
-If you work on agents on other computers through Herdr's machines list, their cues play here, on the computer you're sitting at, with the letter that machine shows.
+Agents on the machines in your Herdr machines list get letters too, and their cues play here, on the computer you're sitting at. Each machine numbers its own agents, so your laptop and a remote can both have an A; the sidebar's machine column tells them apart, and so does the note.
 
-To set it up, install herdr-morse on the remote machine too and give it its own letters and no speakers. Its `morse.json`:
+| Machine                   | Note                                  |
+| ------------------------- | ------------------------------------- |
+| This computer             | C5                                    |
+| 1st in your machines list | E5                                    |
+| 2nd                       | G5                                    |
+| 3rd                       | C6                                    |
+| 4th                       | E6                                    |
+| 5th                       | G6                                    |
+| 6th and later             | the notes in between, never repeating |
+
+Positions count disabled machines, so turning one off never changes another's note; reordering the list does. `status` lists every machine's note.
+
+The remote doesn't need herdr-morse. If it doesn't have it, this computer writes the letters there itself. If it does, it labels its own agents and this computer follows along. In that case, turn its speakers off unless you sit at it:
 
 ```json
-{ "native_sound_disabled": true, "autostart": true, "first_letter": "K", "audio": false }
+{ "native_sound_disabled": true, "autostart": true, "audio": false }
 ```
 
-This computer connects to each enabled machine with your normal `ssh` and reconnects by itself if the connection drops. The connection must not ask for a password (use an SSH key or agent), and the remote's SSH server must allow socket forwarding, which is on by default.
+Morse reaches each machine through the SSH connection Herdr already has open, so a machine that asks for a password works once Herdr is logged in. Without that connection it uses your normal `ssh`, and it reconnects by itself.
+
+## Running it by hand
+
+```bash
+herdr plugin action invoke herdr.morse.status
+herdr plugin action invoke herdr.morse.stop      # stays stopped until you start it or the server restarts
+herdr plugin action invoke herdr.morse.restart
+herdr plugin action invoke herdr.morse.watch
+```
 
 ## Caveats
 
-- **Other computers' sound settings.** Morse can only check this computer's config. If a second computer attached to the same Herdr still has Herdr's own sounds on, that computer hears both.
-- **Click-to-sort is off while Morse runs.** Morse sorts the sidebar so the letters always read top to bottom; the header then says `morse grouped` (or your mode), and clicking it does nothing. `stop` gives the sidebar back.
-- **Very fast changes can be missed.** Morse reads an agent's state when Herdr says it changed, and a remote machine's twice a second. If an agent asks for something and is answered before the next read, there is no sound.
-- **One owner for `$morse`.** If another plugin or script writes the same sidebar field, the two keep overwriting each other and the letter can be wrong.
-- **Letters are per machine.** Without `first_letter`, a remote machine starts at A too, so two agents can both be A.
-- **Two computers on one remote.** Whether you "saw" a remote agent finish is the remote's call, and it judges by whichever computer it thinks is in front. If two laptops are attached, the other one's focus can decide whether you hear Done.
-- **Remote machines without herdr-morse** still play their cues here, but with no letter in front.
-- **Compact and mobile sidebars** don't show the letter, though they keep the same order.
-- The ready-made helpers are not signed by Apple. Delete `prebuilt/` before installing to build your own instead.
+- **Sound plays on every computer running Morse.** Herdr's own sounds follow the screen you're using; Morse plays wherever it runs. If two of your laptops list the same remote, both play its cues.
+- **Letters follow Herdr's grouped order.** If you click the sidebar header to sort by priority, agents move but keep their letters. Herdr saves that choice per screen, where Morse can't see it.
+- **The machine header can't show its note**, because Herdr draws that line itself. You can put it in the name instead, e.g. `herdr machine rename <id> --label "home ♪E"`.
+- **Very fast changes can be missed.** If an agent asks for something and is answered before Morse reads its state, there's no sound.
+- **`$morse` needs one owner.** Another plugin writing the same field would fight with it.
+- **Whether you "saw" a remote agent finish is the remote's call.** With two laptops attached, the other one's focus can decide whether you hear Done.
+- **A remote with Morse installed but stopped** shows no letters for about three seconds before this computer takes over.
+- **After a crash, letters on a remote can linger** for up to a minute.
+- **Compact and mobile sidebars** don't show the code.
+- The ready-made helpers aren't signed by Apple. Delete `prebuilt/` before installing to build your own.
 
-[`docs/internals.md`](docs/internals.md) covers how it works in detail, with every known limit.
+Stock Herdr doesn't let a plugin add to its own sounds or to a machine's header, which is why `setup` turns Herdr's sounds off and the notes live in `status`. If Herdr ever grows those, most of these caveats go away. [`docs/internals.md`](docs/internals.md) has the details and every known limit.
 
 ## Development
 
@@ -105,7 +123,7 @@ This computer connects to each enabled machine with your normal `ssh` and reconn
 make check
 ```
 
-This runs rustfmt, clippy and the tests. The tests start real sound players, so turn your volume down. After changing the source, rebuild the helpers for every platform and stage them together:
+This runs rustfmt, clippy and the tests. The tests start real sound players, so turn your volume down. After changing the source, rebuild the helpers for every platform and stage them in one go:
 
 ```bash
 python3 package.py macos-universal=PATH linux-aarch64=PATH linux-x86_64=PATH
