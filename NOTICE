@@ -1,14 +1,14 @@
-Herdr Morse stock adapter
+Herdr Morse is licensed under the MIT License (LICENSE), except for the sound
+files in assets/, which come from Herdr and stay under the Apache License 2.0
+(LICENSE-APACHE).
 
-Bundled assets/done.mp3 and assets/request.mp3 are unmodified copies of
-assets/sounds/done.mp3 and assets/sounds/request.mp3 from Herdr 0.9.5,
-commit 2ecf19a92fc3a7fff75b6ce3655ef04f4625ec01.
+assets/done.mp3 and assets/request.mp3 are unmodified copies of
+assets/sounds/done.mp3 and assets/sounds/request.mp3 from Herdr 0.9.5
+(https://github.com/herdrdev/herdr, commit
+2ecf19a92fc3a7fff75b6ce3655ef04f4625ec01), added upstream in commit
+0403775fd2a9458417c5349d5441125ab9b2553c ("feat: sound notifications for agent
+state changes", Ogulcan Celik).
+
 assets/done.wav and assets/request.wav are format conversions of those MP3s
-(24 kHz mono 16-bit PCM, `afconvert -f WAVE -d LEI16@24000 -c 1`); the audio is otherwise unmodified.
-Upstream: https://github.com/herdrdev/herdr
-Original asset commit: 0403775fd2a9458417c5349d5441125ab9b2553c
-("feat: sound notifications for agent state changes", Ogulcan Celik).
-Herdr is distributed under the Apache License 2.0, reproduced in LICENSE.
-No separate upstream NOTICE or asset-specific license was present at this release.
-This follows the upstream repository license; it does not assert independently
-verified recording provenance. The adapter is an independent plugin, not a host patch.
+(24 kHz mono 16-bit PCM, `afconvert -f WAVE -d LEI16@24000 -c 1`); the audio is
+otherwise unmodified.
