@@ -106,9 +106,7 @@ herdr plugin action invoke herdr.morse.watch
 
 - **Sound plays on every computer running Morse.** Herdr's own sounds follow the screen you're using; Morse plays wherever it runs. If two of your laptops list the same remote, both play its cues.
 - **Letters follow Herdr's grouped order.** If you click the sidebar header to sort by priority, agents move but keep their letters. Herdr saves that choice per screen, where Morse can't see it.
-- **The machine header can't show its note**, because Herdr draws that line itself. You can put it in the name instead, e.g. `herdr machine rename <id> --label "home ♪E"`.
 - **Very fast changes can be missed.** If an agent asks for something and is answered before Morse reads its state, there's no sound.
-- **`$morse` needs one owner.** Another plugin writing the same field would fight with it.
 - **Whether you "saw" a remote agent finish is the remote's call.** With two laptops attached, the other one's focus can decide whether you hear Done.
 - **A remote with Morse installed but stopped** shows no letters for about three seconds before this computer takes over.
 - **After a crash, letters on a remote can linger** for up to a minute.
