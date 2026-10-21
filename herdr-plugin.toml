@@ -1,0 +1,55 @@
+id = "herdr.morse"
+name = "Morse agent audio"
+version = "0.1.0"
+min_herdr_version = "0.9.5"
+description = "Give each agent a Morse-code letter in the sidebar and before its done and request sounds"
+platforms = ["macos", "linux"]
+
+# Uses the prebuilt helper for this platform when it matches the source;
+# otherwise builds from source with cargo.
+[[build]]
+command = ["sh", "build.sh"]
+
+[[startup]]
+command = ["target/release/herdr-morse", "ensure-watch"]
+
+# Re-arm the watcher when an agent appears or changes state: after enabling
+# the plugin at runtime (there is no plugin-enabled hook) or after a crash.
+# A no-op while it runs, and after an explicit stop.
+[[events]]
+on = "pane.agent_detected"
+command = ["target/release/herdr-morse", "ensure-watch"]
+
+[[events]]
+on = "pane.agent_status_changed"
+command = ["target/release/herdr-morse", "ensure-watch"]
+
+[[actions]]
+id = "ensure-watch"
+title = "Ensure one foreground Morse watch action"
+command = ["target/release/herdr-morse", "ensure-watch"]
+
+[[actions]]
+id = "watch"
+title = "Start Morse watcher (native sound must be disabled)"
+command = ["target/release/herdr-morse", "watch"]
+
+[[actions]]
+id = "restart"
+title = "Restart Morse watcher"
+command = ["target/release/herdr-morse", "restart"]
+
+[[actions]]
+id = "stop"
+title = "Stop Morse watcher and clean up"
+command = ["target/release/herdr-morse", "stop"]
+
+[[actions]]
+id = "status"
+title = "Morse watcher status"
+command = ["target/release/herdr-morse", "status"]
+
+[[actions]]
+id = "doctor"
+title = "Check Morse stock setup"
+command = ["target/release/herdr-morse", "doctor"]
