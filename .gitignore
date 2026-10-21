@@ -1,1 +1,9 @@
 /target/
+.DS_Store
+
+# Local notes and agent instructions
+SPEC.md
+ROADMAP.md
+AGENTS.local.md
+CLAUDE.local.md
+.claude/
