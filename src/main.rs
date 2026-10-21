@@ -227,6 +227,7 @@ fn run() -> Result<(), String> {
         trace.clone(),
         options.state_dir,
         options.record_dir,
+        crate::pcm::note(0),
     );
     let thread = std::thread::Builder::new()
         .name("morse-audio".into())

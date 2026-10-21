@@ -627,42 +627,55 @@ fn real_native_spawn_failure_does_not_claim_delivery() {
     }
     let dir = Dir::new();
     let cue = cue_file(&dir, "cue.wav", 450);
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_herdr-morse"));
-    cmd.arg("--audio-watchdog")
-        .arg(&dir.0)
-        .arg("spawn-recovery")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    unsafe {
-        cmd.pre_exec(|| {
-            // RLIMIT_NOFILE differs: 8 on macOS, 7 on Linux.
-            let nofile = if cfg!(target_os = "macos") { 8 } else { 7 };
-            if setrlimit(nofile, &Limit { soft: 6, hard: 6 }) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
+    // The lowest descriptor limit the watchdog starts under leaves it none
+    // for the player's pipes. How many it needs to start depends on the OS
+    // release, so search for that limit instead of fixing one.
+    let mut tried = Vec::new();
+    let failed = (6..=32u64).find_map(|limit| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_herdr-morse"));
+        cmd.arg("--audio-watchdog")
+            .arg(&dir.0)
+            .arg("spawn-recovery")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(move || {
+                // RLIMIT_NOFILE differs: 8 on macOS, 7 on Linux.
+                let nofile = if cfg!(target_os = "macos") { 8 } else { 7 };
+                let cap = Limit {
+                    soft: limit,
+                    hard: limit,
+                };
+                if setrlimit(nofile, &cap) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut watchdog = Helper(cmd.spawn().unwrap());
+        let mut out = BufReader::new(watchdog.0.stdout.take().unwrap());
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        let started = serde_json::from_str::<Value>(&line).is_ok_and(|v| v["ready"] == true);
+        let reply = started.then(|| {
+            watchdog.send(json!({"op":"play","path":cue,"timeout_ms":2000}));
+            line.clear();
+            out.read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap_or(Value::Null)
         });
-    }
-    let mut watchdog = Helper(cmd.spawn().unwrap());
-    let mut out = BufReader::new(watchdog.0.stdout.take().unwrap());
-    let mut line = String::new();
-    out.read_line(&mut line).unwrap();
-    let ready: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(ready["ready"], true);
-    watchdog.send(json!({"op":"play","path":cue,"timeout_ms":2000}));
-    line.clear();
-    out.read_line(&mut line).unwrap();
-    let failed: Value = serde_json::from_str(&line).unwrap();
-    assert!(
-        failed["error"]
-            .as_str()
-            .unwrap()
-            .starts_with("native spawn:"),
-        "{failed}"
-    );
-    watchdog.eof();
-    assert!(watchdog.wait().success());
+        watchdog.eof();
+        let exited = watchdog.wait();
+        tried.push(format!("{limit}: {reply:?}"));
+        let reply = reply?;
+        let error = reply["error"].as_str().unwrap_or_default();
+        assert!(
+            reply["error"].is_string(),
+            "played despite the limit: {tried:?}"
+        );
+        (error.starts_with("native spawn:") && exited.success()).then_some(reply)
+    });
+    assert!(failed.is_some(), "spawn never failed: {tried:?}");
     assert!(!dir.0.join("audio-completed.json").exists());
     let mut h = Helper::start(&dir, "spawn-recovered");
     blocked(&mut h, "E", json!({"request":cue}));
