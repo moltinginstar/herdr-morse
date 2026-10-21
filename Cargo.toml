@@ -3,8 +3,8 @@ name = "herdr-morse"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Stock Herdr foreground socket adapter, Morse metadata and serialized native audio"
-license = "Apache-2.0"
+description = "Morse-code letters for Herdr agents, in the sidebar and in every sound"
+license = "MIT"
 
 [workspace]
 
