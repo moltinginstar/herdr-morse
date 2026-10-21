@@ -25,6 +25,7 @@ impl Fixture {
             .mode(0o700)
             .create(&path)
             .unwrap();
+        std::fs::write(path.join("config.toml"), "[ui.sound]\nenabled = false\n").unwrap();
         Self(path)
     }
     fn command(&self, operation: &str) -> Command {
@@ -35,6 +36,7 @@ impl Fixture {
             "--state-dir",
             self.0.to_str().unwrap(),
         ]);
+        command.env("HERDR_CONFIG_PATH", self.0.join("config.toml"));
         for name in [
             "HERDR_MORSE_CONFIG_PATH",
             "HERDR_PLUGIN_CONFIG_DIR",
@@ -112,7 +114,7 @@ fn doctor_uses_public_snapshot_and_reports_unverified_audio_guard() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|v| v.as_str().unwrap().contains("focus"))
+            .any(|v| v.as_str().unwrap().contains("acknowledgement"))
     );
 }
 #[test]
@@ -127,4 +129,58 @@ fn invalid_modes_fail_explicitly() {
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("--mode requires"));
     }
+}
+
+#[test]
+fn watch_refuses_while_this_machines_herdr_sound_is_on() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.0.join("config.toml"), "").unwrap();
+    let output = fixture
+        .command("watch")
+        .arg("--native-sound-disabled")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("own sounds are on"));
+}
+
+#[test]
+fn setup_edits_the_config_once_and_acknowledges() {
+    let fixture = Fixture::new();
+    let config = fixture.0.join("config.toml");
+    std::fs::write(&config, "[ui.sound]\nenabled = true\n").unwrap();
+    let run = || {
+        let output = fixture
+            .command("setup")
+            .env("HERDR_PLUGIN_CONFIG_DIR", &fixture.0)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let first = run();
+    assert_eq!(first["changed"], true);
+    let backup = PathBuf::from(first["backup"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(backup).unwrap(),
+        "[ui.sound]\nenabled = true\n"
+    );
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("enabled = false"));
+    assert!(text.contains("\"state_icon\", \"$morse\""));
+    let morse: Value =
+        serde_json::from_slice(&std::fs::read(fixture.0.join("morse.json")).unwrap()).unwrap();
+    assert_eq!(morse["native_sound_disabled"], true);
+    assert_eq!(morse["autostart"], true);
+    assert_eq!(run()["changed"], false);
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+    std::fs::write(fixture.0.join("morse.json"), r#"{"autostart":false}"#).unwrap();
+    run();
+    let morse: Value =
+        serde_json::from_slice(&std::fs::read(fixture.0.join("morse.json")).unwrap()).unwrap();
+    assert_eq!(morse["autostart"], false, "setup keeps an explicit opt-out");
 }
