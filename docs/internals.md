@@ -18,15 +18,19 @@ herdr plugin install moltinginstar/herdr-morse
 herdr plugin action list --plugin herdr.morse
 ```
 
-The manifest's build step runs `sh build.sh`. It installs the committed helper
-from `prebuilt/<platform>/herdr-morse` (`macos-universal`, `linux-aarch64`,
-`linux-x86_64`) when `prebuilt/SOURCE.sha256` equals the hash of the current
-`src/`, `Cargo.toml` and `Cargo.lock` (`sh build.sh --source-hash`), so no Rust
-toolchain is needed. Otherwise, including on other CPU architectures, it builds
-from source with `cargo build --release --locked` (Rust 1.89+), and it fails
-with an install hint when cargo is missing. Linux helpers are static musl
-binaries. Prebuilt helpers are not Developer-ID signed or notarized; review the
-source and delete `prebuilt/` to force a local build if you prefer.
+The manifest's build step runs `sh build.sh`. It downloads
+`herdr-morse-<platform>` (`macos-universal`, `linux-aarch64`, `linux-x86_64`)
+from the GitHub release `v<version>`, where the version comes from
+`herdr-plugin.toml`, so no Rust toolchain is needed. It installs the helper only
+when the release's `SOURCE.sha256` equals the hash of the current `src/`,
+`Cargo.toml` and `Cargo.lock` (`sh build.sh --source-hash`) and the file matches
+the release's `SHA256SUMS`. Otherwise, including on other CPU architectures and
+for source on main that no release covers yet, it builds from source with
+`cargo build --release --locked` (Rust 1.89+), and it fails with an install hint
+when cargo is missing. Linux helpers are static musl binaries. macOS helpers are
+not Developer-ID signed or notarized; Gatekeeper doesn't check them, because
+files that curl downloads carry no quarantine flag. `HERDR_MORSE_RELEASES`
+overrides the download URL; CI uses it to serve a fake release from disk.
 
 For a local checkout, build first, because `herdr plugin link` does not run the
 build step:
@@ -36,15 +40,12 @@ sh build.sh
 herdr plugin link "$PWD"
 ```
 
-Maintainers refresh the prebuilt helpers after any source change by building all
-three platforms from the same source and staging them together:
-
-```sh
-python3 package.py macos-universal=PATH linux-aarch64=PATH linux-x86_64=PATH
-```
-
-It checks each binary's format, copies it into `prebuilt/`, and writes the
-matching `SOURCE.sha256`. Use the actual stock `herdr` binary for registration;
+Maintainers release by bumping `version` in `herdr-plugin.toml` and
+`Cargo.toml` and pushing a signed `vX.Y.Z` tag. `.github/workflows/release.yaml`
+checks the tag against both versions, builds all three platforms from that
+commit, and uploads them with `SHA256SUMS` and `SOURCE.sha256` to a draft
+release before publishing it, since release immutability locks the files on
+publish. Use the actual stock `herdr` binary for registration;
 registration changes its plugin registry, so choose an isolated environment when
 testing.
 
@@ -416,8 +417,9 @@ results are not guarantees for every client layout, crash or scale boundary.
 
 Linux was tested on Debian bookworm arm64 in a container against the stock
 `herdr-linux-aarch64` 0.9.5 release binary, with PulseAudio and a null sink
-recorded by `parec`, as a non-root user. `build.sh` installed the prebuilt
-helper with no cargo on PATH and refused a stale one. The
+recorded by `parec`, as a non-root user. `build.sh` installed a committed
+helper with no cargo on PATH and refused a stale one (before helpers moved to
+GitHub releases; CI now checks the release path). The
 `pane.agent_detected` hook autostarted the watcher; two self-reported agents
 got A and B; request and done cues played through `paplay` straight from the
 bundled WAVs and the recording was nonzero. A SIGKILLed watcher was restarted by

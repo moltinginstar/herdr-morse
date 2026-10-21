@@ -5,8 +5,8 @@ min_herdr_version = "0.9.5"
 description = "Give each agent a Morse-code letter in the sidebar and before its done and request sounds"
 platforms = ["macos", "linux"]
 
-# Uses the prebuilt helper for this platform when it matches the source;
-# otherwise builds from source with cargo.
+# Downloads this version's release helper when it was built from this exact
+# source; otherwise builds from source with cargo.
 [[build]]
 command = ["sh", "build.sh"]
 

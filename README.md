@@ -1,7 +1,7 @@
 # herdr-morse
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![CI](https://github.com/moltinginstar/herdr-morse/actions/workflows/ci.yml/badge.svg)](https://github.com/moltinginstar/herdr-morse/actions/workflows/ci.yml)
+[![CI](https://github.com/moltinginstar/herdr-morse/actions/workflows/ci.yaml/badge.svg)](https://github.com/moltinginstar/herdr-morse/actions/workflows/ci.yaml)
 
 herdr-morse gives each of your [Herdr](https://herdr.dev) agents a letter and taps it in Morse code before the agent's sounds. When something beeps, you know who it was without looking: `•−` and then the done chime means agent A finished; `−•••` and then the request chime means agent B needs you.
 
@@ -12,7 +12,7 @@ Letters follow the sidebar from top to bottom (A, B, C, …, Z, 0–9, AA, …),
 - Herdr 0.9.5 or newer, on macOS or Linux
 - A sound player: `afplay` on macOS (built in); `paplay`, `pw-play`, `aplay` or `ffplay` on Linux
 
-Ready-made helpers are included for macOS (Apple silicon and Intel) and Linux (arm64 and x86_64). Anywhere else it builds from source, which needs Rust 1.89 or newer.
+Each release ships ready-made helpers for macOS (Apple silicon and Intel) and Linux (arm64 and x86_64), and installing downloads the one for your computer. Anywhere else, or when the code you install has changed since the last release, it builds from source, which needs Rust 1.89 or newer.
 
 ## Installation
 
@@ -113,7 +113,6 @@ herdr plugin action invoke herdr.morse.watch
 - **A remote with Morse installed but stopped** shows no letters for about three seconds before this computer takes over.
 - **After a crash, letters on a remote can linger** for up to a minute.
 - **Compact and mobile sidebars** don't show the code.
-- The ready-made helpers aren't signed by Apple. Delete `prebuilt/` before installing to build your own.
 
 Stock Herdr doesn't let a plugin add to its own sounds or to a machine's header, which is why `setup` turns Herdr's sounds off and the notes live in `status`. If Herdr ever grows those, most of these caveats go away. [`docs/internals.md`](docs/internals.md) has the details and every known limit.
 
@@ -123,13 +122,15 @@ Stock Herdr doesn't let a plugin add to its own sounds or to a machine's header,
 make check
 ```
 
-This runs rustfmt, clippy and the tests. The tests start real sound players, so turn your volume down. After changing the source, rebuild the helpers for every platform and stage them in one go:
+This runs rustfmt, clippy and the tests. The tests start real sound players, so turn your volume down.
+
+To release, bump `version` in `herdr-plugin.toml` and `Cargo.toml`, merge, then push a signed tag:
 
 ```bash
-python3 package.py macos-universal=PATH linux-aarch64=PATH linux-x86_64=PATH
+git tag -s v0.2.0 -m v0.2.0 && git push origin v0.2.0
 ```
 
-`build.sh` won't install a helper that doesn't match the source, so a stale one is never used.
+The release workflow builds the helpers for every platform and publishes them. `build.sh` only installs a helper built from exactly the source being installed, so a stale one is never used.
 
 ## License
 
