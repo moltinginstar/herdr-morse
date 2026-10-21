@@ -1,0 +1,2796 @@
+use crate::{PlayerTask, Trace, audio, engine, pcm};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const RPC_TIMEOUT: Duration = Duration::from_millis(400);
+const POLL: Duration = Duration::from_millis(500);
+const TTL: u64 = 5000;
+const GUARD_POLL: Duration = Duration::from_secs(2);
+const METADATA_BUDGET: Duration = Duration::from_millis(100);
+const METADATA_COUNT: usize = 2;
+const SOURCE: &str = "plugin:herdr.morse";
+const RANK: &str = "morse_rank";
+static STOP: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" {
+    fn signal(sig: i32, handler: usize) -> usize;
+    fn getppid() -> i32;
+}
+extern "C" fn interrupted(_: i32) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Grouped,
+    Priority,
+    Identity,
+}
+
+struct Options {
+    command: String,
+    socket: PathBuf,
+    state: PathBuf,
+    mode: Mode,
+    suppress_focused_done: bool,
+    acknowledged: bool,
+    autostart: bool,
+    cues: engine::Cues,
+    trace: Option<PathBuf>,
+    record: Option<PathBuf>,
+    muted: HashSet<String>,
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).map(PathBuf::from)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    native_sound_disabled: Option<bool>,
+    autostart: Option<bool>,
+    mode: Option<String>,
+    suppress_focused_done: Option<bool>,
+    done_cue: Option<PathBuf>,
+    request_cue: Option<PathBuf>,
+    global_cue: Option<PathBuf>,
+    mute_agents: Option<Vec<String>>,
+    event_log: Option<PathBuf>,
+    record_dir: Option<PathBuf>,
+}
+fn config_path() -> Option<PathBuf> {
+    env_path("HERDR_MORSE_CONFIG_PATH")
+        .or_else(|| env_path("HERDR_PLUGIN_CONFIG_DIR").map(|p| p.join("morse.json")))
+}
+fn load_config(opts: &mut Options) -> Result<(), String> {
+    use std::io::Read;
+    let Some(path) = config_path() else {
+        return Ok(());
+    };
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && env_path("HERDR_MORSE_CONFIG_PATH").is_none() =>
+        {
+            return Ok(());
+        }
+        Err(e) => return Err(format!("config {}: {e}", path.display())),
+    };
+    let mut bytes = Vec::new();
+    file.take(65537)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > 65536 {
+        return Err("Morse config exceeds 64KiB".into());
+    }
+    let config: Config =
+        serde_json::from_slice(&bytes).map_err(|e| format!("config {}: {e}", path.display()))?;
+    if let Some(value) = config.native_sound_disabled {
+        opts.acknowledged = value;
+    }
+    if let Some(value) = config.autostart {
+        opts.autostart = value;
+    }
+    if let Some(mode) = config.mode {
+        opts.mode = parse_mode(&mode)?;
+    }
+    if let Some(value) = config.suppress_focused_done {
+        opts.suppress_focused_done = value;
+    }
+    let cue = |p: PathBuf| -> String {
+        (if p.is_absolute() {
+            p
+        } else {
+            path.parent().unwrap_or(Path::new(".")).join(p)
+        })
+        .to_string_lossy()
+        .into()
+    };
+    opts.trace = config.event_log.map(|p| PathBuf::from(cue(p)));
+    opts.record = config.record_dir.map(|p| PathBuf::from(cue(p)));
+    opts.cues.done_override = config.done_cue.map(&cue);
+    opts.cues.request_override = config.request_cue.map(&cue);
+    opts.cues.global_override = config.global_cue.map(&cue);
+    if let Some(muted) = config.mute_agents {
+        opts.muted = muted.into_iter().collect();
+    }
+    Ok(())
+}
+
+fn options() -> Result<Options, String> {
+    let root = env_path("HERDR_PLUGIN_ROOT").unwrap_or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent()?.parent()?.parent().map(Path::to_owned))
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+    });
+    let mut opts = Options {
+        command: std::env::args().nth(1).unwrap_or_else(|| "help".into()),
+        socket: env_path("HERDR_SOCKET_PATH").unwrap_or_default(),
+        state: env_path("HERDR_PLUGIN_STATE_DIR")
+            .map(|p| p.join("morse-runtime"))
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("herdr-morse-{}", audio::uid()))),
+        mode: herdr_sort(),
+        suppress_focused_done: true,
+        acknowledged: std::env::var("HERDR_MORSE_NATIVE_SOUND_DISABLED").as_deref() == Ok("1"),
+        autostart: false,
+        cues: engine::Cues {
+            done: Some(root.join("assets/done.wav").to_string_lossy().into()),
+            request: Some(root.join("assets/request.wav").to_string_lossy().into()),
+            ..Default::default()
+        },
+        trace: None,
+        record: None,
+        muted: HashSet::from(["droid".to_owned()]),
+    };
+    if matches!(
+        opts.command.as_str(),
+        "watch" | "restart" | "doctor" | "ensure-watch"
+    ) {
+        load_config(&mut opts)?;
+        if std::env::var("HERDR_MORSE_NATIVE_SOUND_DISABLED").as_deref() == Ok("1") {
+            opts.acknowledged = true;
+        }
+        if let Ok(mode) = std::env::var("HERDR_MORSE_MODE") {
+            opts.mode = parse_mode(&mode)?;
+        }
+    }
+    let mut args = std::env::args().skip(2);
+    while let Some(arg) = args.next() {
+        if opts.command == "ensure-watch" && arg != "--socket" {
+            return Err("ensure-watch accepts only --socket; configure the server-owned watch action through morse.json and the plugin environment".into());
+        }
+        let mut value = || args.next().ok_or_else(|| format!("{arg} requires a value"));
+        match arg.as_str() {
+            "--socket" => opts.socket = value()?.into(),
+            "--state-dir" => opts.state = value()?.into(),
+            "--mode" => opts.mode = parse_mode(&value()?)?,
+            "--native-sound-disabled" => opts.acknowledged = true,
+            "--done-cue" => {
+                opts.cues.done_override = Some(absolute(value()?.into())?.to_string_lossy().into())
+            }
+            "--request-cue" => {
+                opts.cues.request_override =
+                    Some(absolute(value()?.into())?.to_string_lossy().into())
+            }
+            "--global-cue" => {
+                opts.cues.global_override =
+                    Some(absolute(value()?.into())?.to_string_lossy().into())
+            }
+            "--event-log" => opts.trace = Some(value()?.into()),
+            "--record-dir" => opts.record = Some(value()?.into()),
+            "--mute-agent" => {
+                opts.muted.insert(value()?);
+            }
+            "--include-droid" => {
+                opts.muted.remove("droid");
+            }
+            _ => return Err(format!("unknown option {arg}")),
+        }
+    }
+    Ok(opts)
+}
+fn absolute(path: PathBuf) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Ok(std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join(path))
+    }
+}
+fn parse_mode(s: &str) -> Result<Mode, String> {
+    match s {
+        "auto" => Ok(herdr_sort()),
+        "grouped" | "spaces" | "position" => Ok(Mode::Grouped),
+        "priority" => Ok(Mode::Priority),
+        "identity" => Ok(Mode::Identity),
+        _ => Err("--mode requires auto|spaces|priority|identity".into()),
+    }
+}
+/// Mirrors the server's `ui.agent_panel_sort`; the plugin's agent view then
+/// enforces that order on every client so positions and labels agree.
+fn herdr_config_path() -> PathBuf {
+    env_path("HERDR_CONFIG_PATH").unwrap_or_else(|| {
+        env_path("XDG_CONFIG_HOME")
+            .or_else(|| env_path("HOME").map(|h| h.join(".config")))
+            .unwrap_or_default()
+            .join("herdr/config.toml")
+    })
+}
+fn herdr_sort() -> Mode {
+    let text = std::fs::read_to_string(herdr_config_path()).unwrap_or_default();
+    let mut section = String::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') {
+            section = line
+                .trim_matches(|c| c == '[' || c == ']')
+                .trim()
+                .to_owned();
+        } else if let Some((key, value)) = line.split_once('=') {
+            let key = key.trim();
+            let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
+            if (section == "ui" && key == "agent_panel_sort")
+                || (section.is_empty() && key == "ui.agent_panel_sort")
+            {
+                return if value == "priority" {
+                    Mode::Priority
+                } else {
+                    Mode::Grouped
+                };
+            }
+        }
+    }
+    Mode::Grouped
+}
+/// Inverse of `label`: the bijective base-36 index, used as the sort rank.
+fn rank(label: &str) -> usize {
+    label.bytes().fold(0, |n, b| {
+        n * pcm::ALPHABET.len() + pcm::ALPHABET.bytes().position(|c| c == b).unwrap_or(0) + 1
+    }) - 1
+}
+fn attention(status: &str) -> u8 {
+    match status {
+        "blocked" => 4,
+        "done" => 3,
+        "working" => 2,
+        "idle" => 1,
+        _ => 0,
+    }
+}
+
+fn connect(path: &Path) -> Result<UnixStream, String> {
+    let socket =
+        UnixStream::connect(path).map_err(|e| format!("socket {}: {e}", path.display()))?;
+    socket
+        .set_read_timeout(Some(RPC_TIMEOUT))
+        .map_err(|e| e.to_string())?;
+    socket
+        .set_write_timeout(Some(RPC_TIMEOUT))
+        .map_err(|e| e.to_string())?;
+    Ok(socket)
+}
+fn response(reader: &mut impl std::io::BufRead) -> Result<Value, String> {
+    let bytes = crate::frame(reader)?.ok_or("socket EOF")?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if !value["error"].is_null() {
+        return Err(format!("Herdr API: {}", value["error"]));
+    }
+    if value["id"] != "morse" {
+        return Err("unexpected response id".into());
+    }
+    value
+        .get("result")
+        .cloned()
+        .ok_or_else(|| "missing API result".into())
+}
+fn rpc(path: &Path, method: &str, params: Value) -> Result<Value, String> {
+    let deadline = Instant::now() + RPC_TIMEOUT;
+    let mut socket = deadline_connect(path, deadline)?;
+    write_request(&mut socket, method, params, deadline)?;
+    deadline_response(&mut BufReader::new(socket), deadline)
+}
+fn write_request(
+    socket: &mut UnixStream,
+    method: &str,
+    params: Value,
+    deadline: Instant,
+) -> Result<(), String> {
+    let request = format!(
+        "{}\n",
+        json!({"id":"morse","method":method,"params":params})
+    );
+    if request.len() > 4 * 1024 * 1024 {
+        return Err("RPC request exceeds 4MiB".into());
+    }
+    let mut pending = request.as_bytes();
+    while !pending.is_empty() {
+        remaining(deadline)?;
+        match socket.write(pending) {
+            Ok(0) => return Err("socket write zero".into()),
+            Ok(written) => pending = &pending[written..],
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                wait_socket(socket, 4, deadline)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
+}
+fn deadline_response(
+    reader: &mut BufReader<UnixStream>,
+    deadline: Instant,
+) -> Result<Value, String> {
+    let mut bytes = Vec::new();
+    loop {
+        remaining(deadline)?;
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                wait_socket(reader.get_ref(), 1, deadline)?;
+                continue;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        if chunk.is_empty() {
+            return Err("socket EOF".into());
+        }
+        let end = chunk.iter().position(|b| *b == b'\n').map(|n| n + 1);
+        let count = end.unwrap_or(chunk.len());
+        if bytes.len() + count > 4 * 1024 * 1024 {
+            return Err("RPC frame exceeds 4MiB".into());
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+        reader.consume(count);
+        if end.is_some() {
+            let result = response(&mut std::io::Cursor::new(bytes))?;
+            remaining(deadline)?;
+            return Ok(result);
+        }
+    }
+}
+fn remaining(deadline: Instant) -> Result<Duration, String> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| "RPC deadline exceeded".into())
+}
+fn wait_socket(socket: &UnixStream, events: i16, deadline: Instant) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, count: u32, timeout: i32) -> i32;
+    }
+    loop {
+        let mut ready = PollFd {
+            fd: socket.as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        let wait = remaining(deadline)?.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let result = unsafe { poll(&mut ready, 1, wait) };
+        if result > 0 {
+            return Ok(());
+        }
+        if result == 0 {
+            return Err("socket I/O deadline exceeded".into());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error.to_string());
+        }
+    }
+}
+fn deadline_connect(path: &Path, deadline: Instant) -> Result<UnixStream, String> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    #[repr(C)]
+    struct Address {
+        #[cfg(target_os = "macos")]
+        len: u8,
+        #[cfg(target_os = "macos")]
+        family: u8,
+        #[cfg(not(target_os = "macos"))]
+        family: u16,
+        path: [u8; 108],
+    }
+    unsafe extern "C" {
+        #[link_name = "socket"]
+        fn unix_socket(domain: i32, kind: i32, protocol: i32) -> i32;
+        #[link_name = "connect"]
+        fn unix_connect(fd: i32, address: *const Address, len: u32) -> i32;
+        fn fcntl(fd: i32, command: i32, ...) -> i32;
+    }
+    let bytes = path.as_os_str().as_bytes();
+    let limit = if cfg!(target_os = "macos") { 104 } else { 108 };
+    if bytes.len() >= limit || bytes.contains(&0) {
+        return Err("invalid Unix socket path".into());
+    }
+    let mut address = Address {
+        #[cfg(target_os = "macos")]
+        len: (2 + bytes.len() + 1) as u8,
+        family: 1,
+        path: [0; 108],
+    };
+    address.path[..bytes.len()].copy_from_slice(bytes);
+    let fd = unsafe { unix_socket(1, 1, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    if unsafe { fcntl(fd, 2, 1) } < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let flags = unsafe { fcntl(fd, 3) };
+    let nonblock = if cfg!(target_os = "macos") { 4 } else { 2048 };
+    if flags < 0 || unsafe { fcntl(fd, 4, flags | nonblock) } < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    if unsafe { unix_connect(fd, &address, (2 + bytes.len() + 1) as u32) } < 0 {
+        let error = std::io::Error::last_os_error();
+        let progress = if cfg!(target_os = "macos") { 36 } else { 115 };
+        if error.raw_os_error() != Some(progress) {
+            return Err(error.to_string());
+        }
+        wait_socket(&stream, 4, deadline)?;
+        if let Some(error) = stream.take_error().map_err(|e| e.to_string())? {
+            return Err(error.to_string());
+        }
+    }
+    remaining(deadline)?;
+    Ok(stream)
+}
+
+struct Subscription {
+    socket: UnixStream,
+    thread: Option<std::thread::JoinHandle<()>>,
+    dirty: Arc<AtomicBool>,
+    lost: Arc<AtomicBool>,
+}
+impl Subscription {
+    fn start(path: &Path, subscriptions: Vec<Value>) -> Result<Self, String> {
+        let deadline = Instant::now() + RPC_TIMEOUT;
+        let mut socket = deadline_connect(path, deadline)?;
+        write_request(
+            &mut socket,
+            "events.subscribe",
+            json!({"subscriptions":subscriptions}),
+            deadline,
+        )?;
+        let control = socket.try_clone().map_err(|e| e.to_string())?;
+        let mut reader = BufReader::new(socket);
+        let ack = deadline_response(&mut reader, deadline)?;
+        if ack["type"] != "subscription_started" {
+            return Err("missing subscription_started".into());
+        }
+        reader
+            .get_mut()
+            .set_nonblocking(false)
+            .map_err(|e| e.to_string())?;
+        let dirty = Arc::new(AtomicBool::new(true));
+        let lost = Arc::new(AtomicBool::new(false));
+        let (d, l) = (dirty.clone(), lost.clone());
+        let thread = std::thread::Builder::new()
+            .name("morse-events".into())
+            .spawn(move || {
+                while let Ok(Some(line)) = crate::frame(&mut reader) {
+                    match serde_json::from_slice::<Value>(&line) {
+                        Ok(v) if v["error"].is_null() => {
+                            d.store(true, Ordering::Release);
+                        }
+                        _ => break,
+                    }
+                }
+                l.store(true, Ordering::Release);
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            socket: control,
+            thread: Some(thread),
+            dirty,
+            lost,
+        })
+    }
+    fn dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::AcqRel)
+    }
+    fn lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+}
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let _ = self.socket.shutdown(Shutdown::Both);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+fn topology() -> Vec<Value> {
+    [
+        "workspace.created",
+        "workspace.updated",
+        "workspace.closed",
+        "workspace.moved",
+        "workspace.reordered",
+        "tab.created",
+        "tab.closed",
+        "tab.moved",
+        "pane.created",
+        "pane.closed",
+        "pane.moved",
+        "pane.exited",
+        "pane.agent_detected",
+        "layout.updated",
+    ]
+    .iter()
+    .map(|kind| json!({"type":kind}))
+    .collect()
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct OwnedAction {
+    id: String,
+    command: Vec<String>,
+    platforms: Option<Vec<String>>,
+}
+#[derive(Deserialize)]
+struct OwnedPlugin {
+    plugin_id: String,
+    enabled: bool,
+    plugin_root: PathBuf,
+    version: String,
+    platforms: Option<Vec<String>>,
+    #[serde(default)]
+    actions: Vec<OwnedAction>,
+}
+struct Ownership {
+    root: PathBuf,
+    action: String,
+    executable: PathBuf,
+    args: Vec<String>,
+    fingerprint: Option<(String, OwnedAction, Option<Vec<String>>)>,
+}
+impl Ownership {
+    fn action_id(
+        plugin: Option<&str>,
+        action: Option<&str>,
+        command: &str,
+    ) -> Result<Option<String>, String> {
+        let Some(action) = action else {
+            return Ok(None);
+        };
+        if plugin != Some("herdr.morse")
+            || action != command
+            || !matches!(action, "watch" | "restart")
+        {
+            return Err("watch action ownership context mismatch".into());
+        }
+        Ok(Some(action.into()))
+    }
+    fn context(command: &str) -> Result<Option<Self>, String> {
+        let action = std::env::var("HERDR_PLUGIN_ACTION_ID");
+        if matches!(action, Err(std::env::VarError::NotUnicode(_))) {
+            return Err("invalid action id".into());
+        }
+        let Some(action) = Self::action_id(
+            std::env::var("HERDR_PLUGIN_ID").ok().as_deref(),
+            action.ok().as_deref(),
+            command,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            root: env_path("HERDR_PLUGIN_ROOT")
+                .ok_or("missing action root")?
+                .canonicalize()
+                .map_err(|e| e.to_string())?,
+            action,
+            executable: std::env::current_exe()
+                .and_then(|p| p.canonicalize())
+                .map_err(|e| e.to_string())?,
+            args: std::env::args().skip(1).collect(),
+            fingerprint: None,
+        }))
+    }
+    fn check(&mut self, result: Value) -> Result<bool, String> {
+        if result["type"] != "plugin_list" {
+            return Err("invalid plugin.list type".into());
+        }
+        let plugins: Vec<OwnedPlugin> = serde_json::from_value(result["plugins"].clone())
+            .map_err(|e| format!("invalid plugin.list: {e}"))?;
+        if plugins.is_empty() {
+            return Ok(false);
+        }
+        if plugins.len() != 1 || plugins[0].plugin_id != "herdr.morse" {
+            return Err("invalid filtered plugin.list identity".into());
+        }
+        let plugin = &plugins[0];
+        if !plugin.enabled {
+            return Ok(false);
+        }
+        let registered_root = plugin
+            .plugin_root
+            .canonicalize()
+            .unwrap_or_else(|_| plugin.plugin_root.clone());
+        if registered_root != self.root {
+            return Ok(false);
+        }
+        let mut actions = plugin.actions.iter().filter(|a| a.id == self.action);
+        let Some(action) = actions.next() else {
+            return Ok(false);
+        };
+        if actions.next().is_some() || action.command.is_empty() || plugin.version.is_empty() {
+            return Err("invalid running action fingerprint".into());
+        }
+        let fingerprint = (
+            plugin.version.clone(),
+            action.clone(),
+            plugin.platforms.clone(),
+        );
+        if let Some(expected) = &self.fingerprint {
+            return Ok(expected == &fingerprint);
+        }
+        let platforms = action.platforms.as_ref().or(plugin.platforms.as_ref());
+        if platforms.is_some_and(|p| !p.iter().any(|p| p == std::env::consts::OS)) {
+            return Ok(false);
+        }
+        if action.command[1..] != self.args[..]
+            || self
+                .root
+                .join(&action.command[0])
+                .canonicalize()
+                .map_err(|e| e.to_string())?
+                != self.executable
+        {
+            return Ok(false);
+        }
+        self.fingerprint = Some(fingerprint);
+        Ok(true)
+    }
+}
+#[derive(Clone)]
+struct OwnershipStatus {
+    valid: bool,
+    revoked: bool,
+    epoch: u64,
+    detail: String,
+}
+fn pause_audio(state: &Mutex<engine::State>) {
+    let mut state = engine::lock(state);
+    if !state.shutdown {
+        let revision = state.revision;
+        let _ = state.apply(engine::Message::Snapshot {
+            revision,
+            baseline: true,
+            client_active: false,
+            agents: Vec::new(),
+        });
+    }
+}
+struct OwnershipGuard {
+    latest: Arc<Mutex<OwnershipStatus>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl OwnershipGuard {
+    fn allows(&self, epoch: u64) -> bool {
+        let status = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        status.valid && status.epoch == epoch
+    }
+    fn start(
+        path: PathBuf,
+        owner: Option<Ownership>,
+        state: Arc<Mutex<engine::State>>,
+    ) -> Result<Self, String> {
+        let latest = Arc::new(Mutex::new(OwnershipStatus {
+            valid: owner.is_none(),
+            revoked: false,
+            epoch: 0,
+            detail: if owner.is_none() {
+                "independent CLI".into()
+            } else {
+                "validating action ownership".into()
+            },
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = if let Some(mut owner) = owner {
+            let (latest, stop) = (latest.clone(), stop.clone());
+            Some(
+                std::thread::Builder::new()
+                    .name("morse-ownership".into())
+                    .spawn(move || {
+                        while !stop.load(Ordering::Acquire) {
+                            let next_poll = Instant::now() + GUARD_POLL;
+                            let result =
+                                rpc(&path, "plugin.list", json!({"plugin_id":"herdr.morse"}))
+                                    .and_then(|result| owner.check(result));
+                            {
+                                let mut status = latest.lock().unwrap_or_else(|e| e.into_inner());
+                                match result {
+                                    Ok(true) => {
+                                        status.valid = true;
+                                        status.detail = "action ownership validated".into();
+                                    }
+                                    result => {
+                                        if status.valid {
+                                            status.epoch += 1;
+                                        }
+                                        status.valid = false;
+                                        status.revoked = matches!(result, Ok(false));
+                                        status.detail = match result {
+                                            Ok(false) => "action ownership revoked".into(),
+                                            Err(error) => format!("ownership unknown: {error}"),
+                                            _ => unreachable!(),
+                                        };
+                                        pause_audio(&state);
+                                    }
+                                }
+                                if status.revoked {
+                                    break;
+                                }
+                            }
+                            while !stop.load(Ordering::Acquire) {
+                                let Some(wait) = next_poll.checked_duration_since(Instant::now())
+                                else {
+                                    break;
+                                };
+                                std::thread::park_timeout(wait);
+                            }
+                        }
+                    })
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            latest,
+            stop,
+            thread,
+        })
+    }
+}
+impl Drop for OwnershipGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct PublicAgent {
+    terminal_id: String,
+    pane_id: String,
+    agent: Option<String>,
+    agent_session: Option<Value>,
+    agent_status: String,
+    state_change_seq: u64,
+    completion_seq: Option<u64>,
+    #[serde(default)]
+    tokens: HashMap<String, String>,
+}
+#[derive(Deserialize)]
+struct Pane {
+    pane_id: String,
+}
+#[derive(Deserialize)]
+struct Snapshot {
+    version: String,
+    #[serde(default)]
+    focused_pane_id: Option<String>,
+    agents: Vec<PublicAgent>,
+    panes: Vec<Pane>,
+}
+fn snapshot(path: &Path) -> Result<Snapshot, String> {
+    let response = rpc(path, "session.snapshot", json!({}))?;
+    let snapshot: Snapshot = serde_json::from_value(response["snapshot"].clone())
+        .map_err(|e| format!("snapshot: {e}"))?;
+    if snapshot.agents.len() > 16_384 || snapshot.panes.len() > 16_384 {
+        return Err("snapshot exceeds 16384-agent/pane limit".into());
+    }
+    let mut terminals = HashSet::new();
+    if snapshot
+        .agents
+        .iter()
+        .any(|a| a.terminal_id.is_empty() || !terminals.insert(&a.terminal_id))
+    {
+        return Err("duplicate/empty terminal identity".into());
+    }
+    Ok(snapshot)
+}
+fn label(mut index: usize) -> String {
+    let chars = pcm::ALPHABET.as_bytes();
+    let mut out = Vec::new();
+    loop {
+        out.push(chars[index % chars.len()]);
+        index /= chars.len();
+        if index == 0 {
+            break;
+        }
+        index -= 1;
+    }
+    out.reverse();
+    String::from_utf8(out).expect("ASCII alphabet")
+}
+#[derive(Clone)]
+struct Observed {
+    agent: PublicAgent,
+    lifetime: u64,
+    slot: usize,
+}
+const REMEMBERED_LIMIT: usize = 512;
+/// Stable across server restarts: Herdr resumes agents with the same session id
+/// but new terminal ids, so identity slots are remembered per agent session.
+fn session_key(agent: &PublicAgent) -> Option<String> {
+    let session = agent.agent_session.as_ref()?;
+    Some(format!(
+        "{}/{}",
+        session["agent"].as_str()?,
+        session["value"].as_str()?
+    ))
+}
+struct Reconciler {
+    previous: HashMap<String, Observed>,
+    remembered: HashMap<String, usize>,
+    recency: VecDeque<String>,
+    store: Option<PathBuf>,
+    lifetime: u64,
+    revision: u64,
+    run: String,
+}
+impl Reconciler {
+    fn persistent(store: PathBuf) -> Self {
+        let mut reconciler = Self::new();
+        let saved: Vec<(String, usize)> = std::fs::read(&store)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        for (key, slot) in saved.into_iter().take(REMEMBERED_LIMIT) {
+            if reconciler.remembered.insert(key.clone(), slot).is_none() {
+                reconciler.recency.push_back(key);
+            }
+        }
+        reconciler.store = Some(store);
+        reconciler
+    }
+    fn remember(&mut self) {
+        let mut changed = false;
+        for observed in self.previous.values() {
+            let Some(key) = session_key(&observed.agent) else {
+                continue;
+            };
+            if self.remembered.insert(key.clone(), observed.slot) != Some(observed.slot) {
+                changed = true;
+                self.recency.retain(|k| k != &key);
+                self.recency.push_back(key);
+            }
+        }
+        while self.recency.len() > REMEMBERED_LIMIT {
+            if let Some(key) = self.recency.pop_front() {
+                self.remembered.remove(&key);
+            }
+        }
+        if let (true, Some(store)) = (changed, &self.store) {
+            let saved: Vec<_> = self
+                .recency
+                .iter()
+                .filter_map(|k| Some((k, self.remembered.get(k)?)))
+                .collect();
+            let temp = store.with_extension("tmp");
+            let _ = std::fs::write(&temp, json!(saved).to_string())
+                .and_then(|()| std::fs::rename(&temp, store));
+        }
+    }
+    fn new() -> Self {
+        Self {
+            previous: HashMap::new(),
+            remembered: HashMap::new(),
+            recency: VecDeque::new(),
+            store: None,
+            lifetime: 0,
+            revision: 0,
+            run: format!(
+                "{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ),
+        }
+    }
+    fn assignments(&self, agents: &[PublicAgent], mode: Mode) -> Vec<(usize, String)> {
+        let mut used: HashSet<usize> = agents
+            .iter()
+            .filter_map(|a| self.previous.get(&a.terminal_id).map(|o| o.slot))
+            .collect();
+        let mut order: Vec<usize> = (0..agents.len()).collect();
+        if mode == Mode::Priority {
+            order.sort_by_key(|&i| {
+                (
+                    std::cmp::Reverse(attention(&agents[i].agent_status)),
+                    std::cmp::Reverse(agents[i].state_change_seq),
+                )
+            });
+        }
+        let mut positions = vec![0; agents.len()];
+        for (position, &index) in order.iter().enumerate() {
+            positions[index] = position;
+        }
+        let mut free = 0;
+        agents
+            .iter()
+            .zip(positions)
+            .map(|(agent, position)| {
+                let slot = self
+                    .previous
+                    .get(&agent.terminal_id)
+                    .map(|o| o.slot)
+                    .unwrap_or_else(|| {
+                        if let Some(&slot) =
+                            session_key(agent).and_then(|k| self.remembered.get(&k))
+                            && used.insert(slot)
+                        {
+                            return slot;
+                        }
+                        while used.contains(&free) {
+                            free += 1;
+                        }
+                        let slot = free;
+                        used.insert(slot);
+                        free += 1;
+                        slot
+                    });
+                (
+                    slot,
+                    label(if mode == Mode::Identity {
+                        slot
+                    } else {
+                        position
+                    }),
+                )
+            })
+            .collect()
+    }
+    #[cfg(test)]
+    fn reconcile(
+        &mut self,
+        agents: &[PublicAgent],
+        baseline: bool,
+        opts: &Options,
+        state: &Mutex<engine::State>,
+        trace: &Trace,
+    ) -> Result<Vec<(String, String)>, String> {
+        self.reconcile_labeled(agents, baseline, opts, state, trace, None, None)
+    }
+    fn reconcile_labeled(
+        &mut self,
+        agents: &[PublicAgent],
+        baseline: bool,
+        opts: &Options,
+        state: &Mutex<engine::State>,
+        trace: &Trace,
+        metadata: Option<&Metadata>,
+        focused: Option<&str>,
+    ) -> Result<Vec<(String, String)>, String> {
+        self.revision += 1;
+        let mut next = HashMap::new();
+        let assignments = self.assignments(agents, opts.mode);
+        let now = Instant::now();
+        let mut projected = Vec::new();
+        let mut notices = Vec::new();
+        let mut labels = Vec::new();
+        for (current, (slot, assigned)) in agents.iter().zip(assignments) {
+            let mut current = current.clone();
+            current.agent_session = current
+                .agent_session
+                .filter(|v| !v.is_null())
+                .map(|v| json!({"agent":v["agent"],"kind":v["kind"],"value":v["value"]}));
+            let old = self.previous.get(&current.terminal_id);
+            let replaced = old.is_none_or(|old|
+                matches!((&old.agent.agent, &current.agent), (Some(a), Some(b)) if a != b)
+                || matches!((&old.agent.agent_session, &current.agent_session), (Some(a), Some(b)) if a != b)
+                || current.state_change_seq < old.agent.state_change_seq);
+            if !replaced && let Some(old) = old {
+                if current.agent_session.is_none() {
+                    current.agent_session = old.agent.agent_session.clone();
+                }
+                if current.agent.is_none() {
+                    current.agent = old.agent.agent.clone();
+                }
+            }
+            let lifetime = if replaced {
+                self.lifetime += 1;
+                self.lifetime
+            } else {
+                old.ok_or("missing instance")?.lifetime
+            };
+            labels.push((current.pane_id.clone(), assigned.clone()));
+            let enabled = !current
+                .agent
+                .as_ref()
+                .is_some_and(|a| opts.muted.contains(a));
+            projected.push(engine::Agent {
+                key: current.terminal_id.clone(),
+                endpoint: opts.socket.to_string_lossy().into(),
+                boot_id: self.run.clone(),
+                agent: current.agent.clone(),
+                session: current.agent_session.clone(),
+                instance: Some(json!({"run":self.run,"lifetime":lifetime})),
+                label: metadata
+                    .is_none_or(|m| m.ready(&current.pane_id, &assigned, now))
+                    .then_some(assigned),
+                status: current.agent_status.clone(),
+                state_seq: current.state_change_seq,
+                online: true,
+                baseline: None,
+                audio_enabled: enabled,
+                local: true,
+            });
+            if !baseline && !replaced {
+                let old = old.ok_or("missing prior observation")?;
+                let request = current.agent_status == "blocked"
+                    && current.state_change_seq > old.agent.state_change_seq;
+                let done = matches!(current.agent_status.as_str(), "idle" | "done")
+                    && current.completion_seq == Some(current.state_change_seq)
+                    && current.completion_seq.is_some()
+                    && current.completion_seq != old.agent.completion_seq
+                    && current.state_change_seq > old.agent.state_change_seq;
+                // Native Herdr skips the Finished cue for the pane being looked at.
+                let watched =
+                    done && opts.suppress_focused_done && focused == Some(current.pane_id.as_str());
+                if watched {
+                    trace.event(
+                        json!({"event":"stock_done_suppressed_focused","pane_id":current.pane_id,"focused":focused}),
+                    );
+                }
+                if request || (done && !watched) {
+                    let kind = if request {
+                        engine::Kind::Request
+                    } else {
+                        engine::Kind::Done
+                    };
+                    notices.push(engine::Message::Notification {
+                        event_id: format!(
+                            "stock/{}/{}/{lifetime}/{:?}/{}",
+                            self.run, current.terminal_id, kind, current.state_change_seq
+                        ),
+                        key: Some(current.terminal_id.clone()),
+                        kind,
+                        state_seq: Some(current.state_change_seq),
+                        revision: self.revision,
+                    });
+                }
+            }
+            next.insert(
+                current.terminal_id.clone(),
+                Observed {
+                    agent: current,
+                    lifetime,
+                    slot,
+                },
+            );
+        }
+        let mut state = engine::lock(state);
+        state.apply(engine::Message::Snapshot {
+            revision: self.revision,
+            baseline,
+            client_active: true,
+            agents: projected,
+        })?;
+        for notice in notices {
+            trace.event(json!({"event":"stock_notification","notification":format!("{notice:?}")}));
+            let result = state.apply(notice)?;
+            trace.event(
+                json!({"event":"stock_decision","decision":result,"revision":self.revision}),
+            );
+        }
+        trace.event(json!({"event":"stock_snapshot","baseline":baseline,"revision":self.revision,"labels":labels}));
+        self.previous = next;
+        if opts.mode == Mode::Identity {
+            self.remember();
+        }
+        Ok(labels)
+    }
+}
+
+fn endpoint_key(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let hash = path
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ *b as u64).wrapping_mul(0x100000001b3)
+        });
+    format!("stock-{hash:016x}")
+}
+fn control_path(opts: &Options) -> Result<PathBuf, String> {
+    let dir = PathBuf::from("/tmp").join(format!("herdr-morse-{}-control", audio::uid()));
+    audio::private_dir(&dir)?;
+    let identity = absolute(opts.state.clone())?.join(endpoint_key(&opts.socket));
+    Ok(dir.join(format!("{}.sock", endpoint_key(&identity))))
+}
+fn lockfile(path: &Path) -> Result<File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| e.to_string())
+}
+fn metadata(path: &Path, pane: &str, value: Option<&str>) -> Result<(), String> {
+    rpc(
+        path,
+        "pane.report_metadata",
+        json!({"pane_id":pane,"source":SOURCE,"tokens":{"morse":value,RANK:value.map(|v| format!("{:05}", rank(v)))},"ttl_ms":TTL}),
+    )
+    .map(|_| ())
+}
+/// Sorting every client's Agents view by the published rank makes sidebar,
+/// compact rail, mobile list, indexed focus and next/previous navigation all
+/// present agents in exactly the order the labels were assigned.
+fn set_view(path: &Path, mode: Mode) -> Result<(), String> {
+    let label = match mode {
+        Mode::Grouped => "morse grouped",
+        Mode::Priority => "morse priority",
+        Mode::Identity => "morse identity",
+    };
+    let result = rpc(
+        path,
+        "agent.view.set",
+        json!({"source":SOURCE,"label":label,"sort":[{"field":{"token":RANK},"order":"asc"}]}),
+    )?;
+    if result["active"] != true || result["source"] != SOURCE {
+        return Err(format!("agent view not installed: {result}"));
+    }
+    Ok(())
+}
+fn clear_view(path: &Path) {
+    let _ = rpc(path, "agent.view.clear", json!({"source":SOURCE}));
+}
+struct Publication {
+    desired: Option<String>,
+    published: Option<(String, Instant)>,
+    observed: Option<String>,
+    next_attempt: Instant,
+    failures: u32,
+}
+#[derive(Default)]
+struct Metadata {
+    panes: HashMap<String, Publication>,
+    rotation: VecDeque<String>,
+}
+impl Metadata {
+    fn sync(&mut self, labels: Vec<(String, String)>, snap: &Snapshot, now: Instant) {
+        let present: HashSet<_> = snap.panes.iter().map(|p| p.pane_id.as_str()).collect();
+        let observed: HashMap<_, _> = snap
+            .agents
+            .iter()
+            .map(|a| (a.pane_id.as_str(), a.tokens.get("morse")))
+            .collect();
+        let desired: HashSet<_> = labels.iter().map(|(pane, _)| pane.clone()).collect();
+        for (pane, publication) in &mut self.panes {
+            if !desired.contains(pane.as_str()) && publication.desired.take().is_some() {
+                publication.failures = 0;
+                publication.next_attempt = now;
+            }
+        }
+        for (pane, value) in labels {
+            let publication = self.panes.entry(pane.clone()).or_insert_with(|| {
+                self.rotation.push_back(pane.clone());
+                Publication {
+                    desired: None,
+                    published: None,
+                    observed: None,
+                    next_attempt: now,
+                    failures: 0,
+                }
+            });
+            publication.observed = observed.get(pane.as_str()).and_then(|v| *v).cloned();
+            if publication.desired.as_ref() != Some(&value) {
+                publication.failures = 0;
+                publication.next_attempt = now;
+            } else if publication.failures == 0 && publication.observed.as_ref() != Some(&value) {
+                publication.next_attempt = now;
+            }
+            publication.desired = Some(value);
+        }
+        self.panes.retain(|pane, publication| {
+            present.contains(pane.as_str())
+                && (publication.desired.is_some()
+                    || publication.published.as_ref().is_some_and(|(_, at)| {
+                        now.duration_since(*at) < Duration::from_millis(TTL)
+                    }))
+        });
+        self.rotation.retain(|pane| self.panes.contains_key(pane));
+    }
+    fn ready(&self, pane: &str, label: &str, now: Instant) -> bool {
+        self.panes.get(pane).is_some_and(|p| {
+            p.observed.as_deref() == Some(label)
+                && p.published.as_ref().is_some_and(|(v, at)| {
+                    v == label && now.duration_since(*at) < Duration::from_millis(TTL)
+                })
+        })
+    }
+    fn degraded(&self, now: Instant) -> usize {
+        self.panes
+            .iter()
+            .filter(|(pane, p)| {
+                p.desired
+                    .as_deref()
+                    .is_some_and(|value| !self.ready(pane, value, now))
+            })
+            .count()
+    }
+    fn pump(&mut self, path: &Path, trace: &Trace, mut allowed: impl FnMut() -> bool) {
+        let start = Instant::now();
+        let mut attempts = 0;
+        for _ in 0..self.rotation.len() {
+            if attempts >= METADATA_COUNT || start.elapsed() >= METADATA_BUDGET || !allowed() {
+                break;
+            }
+            let Some(pane) = self.rotation.pop_front() else {
+                break;
+            };
+            self.rotation.push_back(pane.clone());
+            let Some(publication) = self.panes.get_mut(&pane) else {
+                continue;
+            };
+            if Instant::now() < publication.next_attempt {
+                continue;
+            }
+            attempts += 1;
+            let attempt_started = Instant::now();
+            let result = if let Some(value) = &publication.desired {
+                metadata(path, &pane, Some(value))
+            } else if let Some((value, _)) = &publication.published {
+                rpc(path, "pane.get", json!({"pane_id":pane})).and_then(|current| {
+                    if current["pane"]["tokens"]["morse"].as_str() == Some(value.as_str())
+                        && allowed()
+                    {
+                        metadata(path, &pane, None)
+                    } else {
+                        Ok(())
+                    }
+                })
+            } else {
+                Ok(())
+            };
+            let now = Instant::now();
+            match result {
+                Ok(()) => {
+                    publication.observed = publication.desired.clone();
+                    publication.published = publication
+                        .desired
+                        .clone()
+                        .map(|value| (value, attempt_started));
+                    publication.failures = 0;
+                    publication.next_attempt = attempt_started + Duration::from_secs(2);
+                    trace.event(json!({"event":"stock_metadata","pane_id":pane,"morse":publication.desired,"ttl_ms":TTL}));
+                }
+                Err(error) => {
+                    publication.failures = publication.failures.saturating_add(1);
+                    publication.next_attempt =
+                        now + Duration::from_secs(1 << publication.failures.min(3));
+                    trace.event(json!({"event":"stock_metadata_degraded","pane_id":pane,"error":error,"failures":publication.failures,"ttl_ms":TTL}));
+                }
+            }
+        }
+    }
+    fn cleanup(&self, path: &Path) {
+        let start = Instant::now();
+        for (pane, publication) in &self.panes {
+            if start.elapsed() >= Duration::from_secs(2) {
+                break;
+            }
+            let Some((value, _)) = &publication.published else {
+                continue;
+            };
+            if let Ok(current) = rpc(path, "pane.get", json!({"pane_id":pane}))
+                && current["pane"]["tokens"]["morse"].as_str() == Some(value.as_str())
+                && start.elapsed() < Duration::from_secs(2)
+            {
+                let _ = metadata(path, pane, None);
+            }
+        }
+    }
+}
+struct Service {
+    listener: UnixListener,
+    path: PathBuf,
+    _lock: File,
+}
+impl Service {
+    fn bind(opts: &Options) -> Result<Self, String> {
+        let base = endpoint_key(&opts.socket);
+        let lock = lockfile(&opts.state.join(format!("{base}.lock")))?;
+        lock.try_lock().map_err(|_| {
+            "watcher already running for this state directory/socket; use status or restart"
+                .to_owned()
+        })?;
+        let path = control_path(opts)?;
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+        }
+        let listener = UnixListener::bind(&path).map_err(|e| {
+            format!(
+                "control socket {}: {e}; choose a shorter --state-dir if necessary",
+                path.display()
+            )
+        })?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        Ok(Self {
+            listener,
+            path,
+            _lock: lock,
+        })
+    }
+    fn control(&self, health: &str, revision: u64, mode: Mode) -> Result<bool, String> {
+        match self.listener.accept() {
+            Ok((mut socket, _)) => {
+                socket
+                    .set_read_timeout(Some(Duration::from_millis(100)))
+                    .map_err(|e| e.to_string())?;
+                socket
+                    .set_write_timeout(Some(Duration::from_millis(100)))
+                    .map_err(|e| e.to_string())?;
+                let request = crate::frame(&mut BufReader::new(&mut socket));
+                let stop = request
+                    .ok()
+                    .flatten()
+                    .and_then(|v| serde_json::from_slice::<Value>(&v).ok())
+                    .is_some_and(|v| v["op"] == "stop");
+                let _ = writeln!(
+                    socket,
+                    "{}",
+                    json!({"running":true,"pid":std::process::id(),"health":health,"revision":revision,"mode":format!("{mode:?}"),"stopping":stop})
+                );
+                Ok(stop)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+impl Drop for Service {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+fn control(opts: &Options, stop: bool) -> Result<(), String> {
+    let path = control_path(opts)?;
+    let mut socket = match connect(&path) {
+        Ok(socket) => socket,
+        Err(error) => {
+            let lock = lockfile(
+                &opts
+                    .state
+                    .join(format!("{}.lock", endpoint_key(&opts.socket))),
+            )?;
+            if lock.try_lock().is_ok() {
+                println!("{}", json!({"running":false}));
+                return Ok(());
+            }
+            return Err(format!(
+                "watcher owns lock but control unavailable: {error}"
+            ));
+        }
+    };
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| e.to_string())?;
+    let sent = writeln!(socket, "{}", json!({"op":if stop {"stop"} else {"status"}}));
+    if !stop {
+        sent.map_err(|e| e.to_string())?;
+        let line = crate::frame(&mut BufReader::new(socket))?.ok_or("control EOF")?;
+        print!("{}", String::from_utf8_lossy(&line));
+        return Ok(());
+    }
+    drop(socket);
+    let lock = lockfile(
+        &opts
+            .state
+            .join(format!("{}.lock", endpoint_key(&opts.socket))),
+    )?;
+    let start = Instant::now();
+    loop {
+        if lock.try_lock().is_ok() {
+            println!("{}", json!({"running":false,"stopped":true}));
+            return Ok(());
+        }
+        if start.elapsed() > Duration::from_secs(6) {
+            return Err(format!(
+                "stop not confirmed within 6s; request send={}; no process was killed",
+                if sent.is_ok() { "accepted" } else { "failed" }
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+/// Fingerprint of the files the watcher's behaviour is derived from; a change
+/// re-executes the watcher in place so edits apply without a manual restart.
+fn config_fingerprint() -> Vec<Option<(std::time::SystemTime, u64)>> {
+    [config_path(), Some(herdr_config_path())]
+        .into_iter()
+        .map(|path| {
+            let meta = std::fs::metadata(path?).ok()?;
+            Some((meta.modified().ok()?, meta.len()))
+        })
+        .collect()
+}
+/// Written by `stop` so agent event hooks do not undo an explicit stop.
+fn stopped_marker(opts: &Options) -> PathBuf {
+    opts.state
+        .join(format!("{}.stopped", endpoint_key(&opts.socket)))
+}
+fn ensure_watch(opts: &Options) -> Result<(), String> {
+    // startup and agent event hooks all land here; autostart gates all of them.
+    let event = std::env::var("HERDR_PLUGIN_EVENT").ok();
+    if event.is_some() && !opts.autostart {
+        println!("{}", json!({"autostart":false,"started":false}));
+        return Ok(());
+    }
+    // A new server (startup) starts fresh; agent events respect an explicit stop.
+    if event.as_deref().is_some_and(|e| e != "startup") && stopped_marker(opts).exists() {
+        println!("{}", json!({"stopped_by_user":true,"started":false}));
+        return Ok(());
+    }
+    if !opts.acknowledged {
+        return Err(
+            "ensure-watch refused: first acknowledge native sound disabled in morse.json".into(),
+        );
+    }
+    let base = endpoint_key(&opts.socket);
+    let ensure = lockfile(&opts.state.join(format!("{base}.ensure.lock")))?;
+    match ensure.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            println!("{}", json!({"ensure_in_progress":true}));
+            return Ok(());
+        }
+        Err(e) => return Err(e.to_string()),
+    }
+    let watcher = lockfile(&opts.state.join(format!("{base}.lock")))?;
+    match watcher.try_lock() {
+        Ok(()) => {
+            watcher.unlock().map_err(|e| e.to_string())?;
+        }
+        Err(std::fs::TryLockError::WouldBlock) => {
+            println!("{}", json!({"running":true,"already_running":true}));
+            return Ok(());
+        }
+        Err(e) => return Err(e.to_string()),
+    }
+    let invoked = rpc(
+        &opts.socket,
+        "plugin.action.invoke",
+        json!({"action_id":"herdr.morse.watch"}),
+    )?;
+    if invoked["type"] != "plugin_action_invoked" || invoked["log"]["status"] != "running" {
+        return Err(format!("watch action not admitted: {invoked}"));
+    }
+    let start = Instant::now();
+    loop {
+        match watcher.try_lock() {
+            Ok(()) => {
+                watcher.unlock().map_err(|e| e.to_string())?;
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                println!(
+                    "{}",
+                    json!({"running":true,"action":"herdr.morse.watch","log_id":invoked["log"]["log_id"]})
+                );
+                return Ok(());
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+        if start.elapsed() >= Duration::from_secs(2) {
+            return Err(format!(
+                "watch action admitted but did not retain singleton lock within 2s; inspect plugin log {}",
+                invoked["log"]["log_id"]
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn watch(opts: &Options) -> Result<(), String> {
+    if !opts.acknowledged {
+        return Err("refusing audio: set [ui.sound] enabled=false on EVERY attached client, then pass --native-sound-disabled or HERDR_MORSE_NATIVE_SOUND_DISABLED=1. Stock cannot verify client-local configuration; this is your explicit acknowledgement, not automatic detection".into());
+    }
+    if audio::player().is_none() {
+        return Err(if cfg!(target_os = "macos") {
+            "missing /usr/bin/afplay".into()
+        } else {
+            "no WAV player on PATH: install paplay (PulseAudio), pw-play (PipeWire), aplay (ALSA) or ffplay".into()
+        });
+    }
+    let ownership = Ownership::context(&opts.command)?;
+    let service = Service::bind(opts)?;
+    let _ = std::fs::remove_file(stopped_marker(opts));
+    let trace = Trace::new(opts.trace.clone())?;
+    trace.warning("client-local native sound must remain disabled on every attached client");
+    if audio::decoder().is_none() {
+        trace.warning(
+            "no cue decoder (ffmpeg) on PATH: custom non-WAV cues fall back to the bundled cues",
+        );
+    }
+    let state = Arc::new(Mutex::new(engine::State::new(false)));
+    engine::lock(&state).apply(engine::Message::Hello {
+        protocol: 1,
+        client_id: "stock-adapter-internal".into(),
+        cues: opts.cues.clone(),
+        native_sound_enabled: false,
+    })?;
+    if let Some(record) = &opts.record {
+        audio::private_dir(record)?;
+    }
+    let guard = OwnershipGuard::start(opts.socket.clone(), ownership, state.clone())?;
+    let player = audio::Audio::new(
+        state.clone(),
+        trace.clone(),
+        opts.state.clone(),
+        opts.record.clone(),
+    );
+    let mut worker = PlayerTask {
+        state: state.clone(),
+        thread: Some(
+            std::thread::Builder::new()
+                .name("morse-audio".into())
+                .spawn(move || player.run())
+                .map_err(|e| e.to_string())?,
+        ),
+    };
+    STOP.store(false, Ordering::Relaxed);
+    let parent = unsafe { getppid() };
+    let previous_signals = unsafe {
+        (
+            signal(2, interrupted as *const () as usize),
+            signal(15, interrupted as *const () as usize),
+        )
+    };
+    let mut reconciler = Reconciler::persistent(
+        opts.state
+            .join(format!("{}.identity.json", endpoint_key(&opts.socket))),
+    );
+    let mut subscriptions: Option<(Subscription, Option<Subscription>, Vec<String>)> = None;
+    let mut baseline = true;
+    let mut last_read = Instant::now() - POLL;
+    let mut health = "connecting".to_owned();
+    let mut metadata_state = Metadata::default();
+    let mut ownership_epoch = 0;
+    let mut ownership_paused = true;
+    let mut force = true;
+    let fingerprint = config_fingerprint();
+    let mut last_config_check = Instant::now();
+    let mut reload = false;
+    let result: Result<(), String> = (|| {
+        loop {
+            audio::cleanup_confirmed()?;
+            if last_config_check.elapsed() >= Duration::from_secs(1) {
+                last_config_check = Instant::now();
+                if config_fingerprint() != fingerprint {
+                    trace.event(json!({"event":"stock_config_reload"}));
+                    reload = true;
+                    break;
+                }
+            }
+            if STOP.load(Ordering::Relaxed)
+                || unsafe { getppid() } != parent
+                || service.control(&health, reconciler.revision, opts.mode)?
+            {
+                break;
+            }
+            let ownership = guard
+                .latest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if ownership.revoked {
+                trace.warning(&ownership.detail);
+                break;
+            }
+            if !ownership.valid {
+                health = ownership.detail;
+                ownership_paused = true;
+                baseline = true;
+                force = true;
+                std::thread::sleep(Duration::from_millis(60));
+                continue;
+            }
+            if ownership_paused || ownership_epoch != ownership.epoch {
+                ownership_paused = false;
+                ownership_epoch = ownership.epoch;
+                baseline = true;
+                force = true;
+            }
+            let invalid = subscriptions
+                .as_ref()
+                .is_some_and(|(t, s, _)| t.lost() || s.as_ref().is_some_and(Subscription::lost));
+            if invalid {
+                subscriptions = None;
+                baseline = true;
+                force = true;
+                engine::lock(&state).apply(engine::Message::Snapshot {
+                    revision: reconciler.revision,
+                    baseline: true,
+                    client_active: false,
+                    agents: Vec::new(),
+                })?;
+            }
+            let mut publication_pumped = false;
+            let dirty = subscriptions
+                .as_ref()
+                .is_some_and(|(t, s, _)| t.dirty() | s.as_ref().is_some_and(Subscription::dirty));
+            if force || dirty || last_read.elapsed() >= POLL {
+                force = false;
+                last_read = Instant::now();
+                let update: Result<(), String> = (|| {
+                    if subscriptions.is_none() {
+                        subscriptions = Some((
+                            Subscription::start(&opts.socket, topology())?,
+                            None,
+                            Vec::new(),
+                        ));
+                        baseline = true;
+                    }
+                    let mut snap = snapshot(&opts.socket)?;
+                    let mut panes: Vec<_> = snap.panes.iter().map(|p| p.pane_id.clone()).collect();
+                    panes.sort();
+                    panes.dedup();
+                    let (_, scoped, previous) =
+                        subscriptions.as_mut().ok_or("missing subscription")?;
+                    if panes != *previous || (scoped.is_none() && !panes.is_empty()) {
+                        let replacement = if panes.is_empty() {
+                            None
+                        } else {
+                            Some(Subscription::start(
+                                &opts.socket,
+                                panes
+                                    .iter()
+                                    .map(
+                                        |p| json!({"type":"pane.agent_status_changed","pane_id":p}),
+                                    )
+                                    .collect(),
+                            )?)
+                        };
+                        *scoped = replacement;
+                        *previous = panes;
+                        snap = snapshot(&opts.socket)?;
+                        force = true;
+                    }
+                    if subscriptions.as_ref().is_some_and(|(t, s, _)| {
+                        t.lost() || s.as_ref().is_some_and(Subscription::lost)
+                    }) {
+                        return Err("subscription lost while reconciling".into());
+                    }
+                    let labels = snap
+                        .agents
+                        .iter()
+                        .zip(reconciler.assignments(&snap.agents, opts.mode))
+                        .map(|(a, (_, label))| (a.pane_id.clone(), label))
+                        .collect();
+                    metadata_state.sync(labels, &snap, Instant::now());
+                    publication_pumped = true;
+                    metadata_state.pump(&opts.socket, &trace, || {
+                        !STOP.load(Ordering::Relaxed)
+                            && unsafe { getppid() } == parent
+                            && guard.allows(ownership_epoch)
+                    });
+                    let ownership = guard.latest.lock().unwrap_or_else(|e| e.into_inner());
+                    if !ownership.valid || ownership.epoch != ownership_epoch {
+                        baseline = true;
+                        force = true;
+                        return Ok(());
+                    }
+                    // Re-assert the plugin-owned sidebar order on every baseline:
+                    // it is what makes the visible row order equal the label order.
+                    let view = if baseline {
+                        set_view(&opts.socket, opts.mode).err()
+                    } else {
+                        None
+                    };
+                    if let Some(error) = &view {
+                        trace.warning(&format!("agent view unavailable: {error}"));
+                    }
+                    reconciler.reconcile_labeled(
+                        &snap.agents,
+                        baseline,
+                        opts,
+                        &state,
+                        &trace,
+                        Some(&metadata_state),
+                        snap.focused_pane_id.as_deref(),
+                    )?;
+                    baseline = false;
+                    let degraded = metadata_state.degraded(Instant::now());
+                    health = format!(
+                        "watching stock {}; metadata degraded panes={degraded}{}",
+                        snap.version,
+                        view.map(|e| format!("; agent view unavailable: {e}"))
+                            .unwrap_or_default()
+                    );
+                    Ok(())
+                })();
+                if let Err(error) = update {
+                    trace.warning(&format!("reconcile paused: {error}"));
+                    health = format!("reconnecting: {error}");
+                    subscriptions = None;
+                    baseline = true;
+                    engine::lock(&state).apply(engine::Message::Snapshot {
+                        revision: reconciler.revision,
+                        baseline: true,
+                        client_active: false,
+                        agents: Vec::new(),
+                    })?;
+                }
+            }
+            if !publication_pumped && !baseline {
+                metadata_state.pump(&opts.socket, &trace, || {
+                    !STOP.load(Ordering::Relaxed)
+                        && unsafe { getppid() } == parent
+                        && guard.allows(ownership_epoch)
+                });
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        Ok(())
+    })();
+    pause_audio(&state);
+    drop(subscriptions);
+    drop(guard);
+    let stopped = worker.stop().and_then(|()| audio::cleanup_confirmed());
+    // A reload keeps labels and the view in place; the re-executed watcher
+    // republishes them before their TTL lapses.
+    if !reload {
+        metadata_state.cleanup(&opts.socket);
+        clear_view(&opts.socket);
+    }
+    unsafe {
+        signal(2, previous_signals.0);
+        signal(15, previous_signals.1);
+    }
+    trace.event(json!({"event":"stock_stopped","metadata_expiry_ms":TTL,"reload":reload}));
+    stopped?;
+    result?;
+    drop(service);
+    if reload {
+        use std::os::unix::process::CommandExt;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        // exec keeps the PID, so Herdr still sees the same running action.
+        let error = std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .exec();
+        return Err(format!("config reload exec failed: {error}"));
+    }
+    Ok(())
+}
+
+pub fn run() -> Result<(), String> {
+    let mut opts = options()?;
+    // One server reached by two spellings of its path must share one watcher.
+    if let Ok(socket) = opts.socket.canonicalize() {
+        opts.socket = socket;
+    }
+    if matches!(opts.command.as_str(), "help" | "--help" | "-h") {
+        println!(
+            "herdr-morse watch|ensure-watch|restart|stop|status|doctor [--socket PATH] [--state-dir PATH] [--mode auto|spaces|priority|identity] [--native-sound-disabled] [--done-cue PATH] [--request-cue PATH] [--global-cue PATH] [--event-log PATH] [--record-dir PATH] [--mute-agent NAME] [--include-droid]\nwatch/restart stay foreground. HERDR_SOCKET_PATH required; HERDR_PLUGIN_STATE_DIR shared by actions. HERDR_MORSE_MODE sets mode. HERDR_MORSE_NATIVE_SOUND_DISABLED=1 acknowledges disabling native audio on every client. See README for setup and stock API gaps."
+        );
+        return Ok(());
+    }
+    if opts.socket.as_os_str().is_empty() {
+        return Err("set HERDR_SOCKET_PATH or --socket to the stock server socket".into());
+    }
+    if let Some(parent) = opts.state.parent()
+        && !parent.exists()
+    {
+        return Err(format!(
+            "state parent {} does not exist; create it first",
+            parent.display()
+        ));
+    }
+    audio::private_dir(&opts.state)?;
+    match opts.command.as_str() {
+        "watch" => watch(&opts),
+        "ensure-watch" => ensure_watch(&opts),
+        "restart" => {
+            control(&opts, true)?;
+            watch(&opts)
+        }
+        "stop" => {
+            std::fs::write(stopped_marker(&opts), b"").map_err(|e| e.to_string())?;
+            control(&opts, true)
+        }
+        "status" => control(&opts, false),
+        "doctor" => {
+            let snap = snapshot(&opts.socket)?;
+            println!(
+                "{}",
+                json!({"stock_version":snap.version,"agents":snap.agents.len(),"socket":opts.socket,"state_dir":opts.state,
+                "herdr_bin_path":env_path("HERDR_BIN_PATH"),"transport":"public Unix JSON socket; no Herdr CLI subprocess",
+                "autostart":opts.autostart,"event_log":opts.trace,"record_dir":opts.record,
+                "native_audio_acknowledged_not_verified":opts.acknowledged,"native_audio_requirement":"[ui.sound] enabled=false on EVERY attached local/remote client; stock cannot inspect client config",
+                "player":audio::player().map(|(p, _)| p),"decoder_for_non_wav_cues":audio::decoder(),
+                "cue_candidates_done":opts.cues.paths(engine::Kind::Done),"cue_candidates_request":opts.cues.paths(engine::Kind::Request),
+                "mode":format!("{:?}", opts.mode).to_lowercase(),"suppress_focused_done":opts.suppress_focused_done,
+                "sidebar_requirement":"put $morse after the state icon in the first expanded Agent row AND every rows_by_agent override; row order is enforced by the plugin's agent view",
+                "gaps":["outer-terminal focus unobservable: done is suppressed for the server-focused pane even when the terminal window is unfocused","labels are per server; agents from several machines in one client can share a label","remote servers need a watcher on that machine","native sound guard is explicit user acknowledgement, not config verification"]})
+            );
+            Ok(())
+        }
+        _ => Err(format!("unknown command {}", opts.command)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn agent(id: &str, pane: &str, seq: u64, status: &str, completion: Option<u64>) -> PublicAgent {
+        PublicAgent {
+            terminal_id: id.into(),
+            pane_id: pane.into(),
+            agent: Some("claude".into()),
+            agent_session: None,
+            agent_status: status.into(),
+            state_change_seq: seq,
+            completion_seq: completion,
+            tokens: HashMap::new(),
+        }
+    }
+    fn opts() -> Options {
+        Options {
+            command: "watch".into(),
+            socket: "/tmp/test.sock".into(),
+            state: "/tmp/unused".into(),
+            mode: Mode::Grouped,
+            suppress_focused_done: true,
+            acknowledged: true,
+            autostart: false,
+            cues: Default::default(),
+            trace: None,
+            record: None,
+            muted: HashSet::new(),
+        }
+    }
+    fn state() -> Mutex<engine::State> {
+        let mut s = engine::State::new(false);
+        s.apply(engine::Message::Hello {
+            protocol: 1,
+            client_id: "test".into(),
+            cues: Default::default(),
+            native_sound_enabled: false,
+        })
+        .unwrap();
+        Mutex::new(s)
+    }
+    #[test]
+    fn stop_accepts_owner_exit_without_acknowledgement() {
+        let dir = std::env::temp_dir().join(format!(
+            "morse-stop-race-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        audio::private_dir(&dir).unwrap();
+        let mut opts = opts();
+        opts.state = dir.clone();
+        let service = Service::bind(&opts).unwrap();
+        let client = std::thread::spawn(move || control(&opts, true));
+        let start = Instant::now();
+        let (mut socket, _) = loop {
+            match service.listener.accept() {
+                Ok(socket) => break socket,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && start.elapsed() < Duration::from_secs(2) =>
+                {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(error) => panic!("control accept: {error}"),
+            }
+        };
+        let request = crate::frame(&mut BufReader::new(&mut socket))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&request).unwrap()["op"],
+            "stop"
+        );
+        drop(socket);
+        drop(service);
+        client.join().unwrap().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn recovered_ownership_rejects_stale_epoch_publication() {
+        let state = Arc::new(state());
+        let guard = OwnershipGuard::start("/tmp/unused".into(), None, state.clone()).unwrap();
+        let captured_epoch = 0;
+        assert!(guard.allows(captured_epoch));
+        {
+            let mut status = guard.latest.lock().unwrap();
+            status.valid = false;
+            status.epoch += 1;
+            pause_audio(&state);
+            status.valid = true;
+        }
+        let snap = Snapshot {
+            focused_pane_id: None,
+            version: "0.9.5".into(),
+            agents: vec![agent("terminal", "w1:p1", 1, "idle", None)],
+            panes: vec![Pane {
+                pane_id: "w1:p1".into(),
+            }],
+        };
+        let mut metadata = Metadata::default();
+        metadata.sync(vec![("w1:p1".into(), "A".into())], &snap, Instant::now());
+        let trace = Trace::new(None).unwrap();
+        for _ in 0..2 {
+            metadata.pump(
+                Path::new("/tmp/never-contact-stale-epoch.sock"),
+                &trace,
+                || guard.allows(captured_epoch),
+            );
+            assert_eq!(metadata.panes["w1:p1"].failures, 0);
+            assert!(metadata.panes["w1:p1"].published.is_none());
+        }
+        let fresh_epoch = guard.latest.lock().unwrap().epoch;
+        let mut reconciler = Reconciler::new();
+        reconciler
+            .reconcile(&snap.agents, true, &opts(), &state, &trace)
+            .unwrap();
+        assert!(guard.allows(fresh_epoch));
+        assert!(!guard.allows(captured_epoch));
+        assert!(engine::lock(&state).queue.is_empty());
+    }
+    #[test]
+    fn rpc_reads_buffered_response_after_peer_closes() {
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        writeln!(peer, "{}", json!({"id":"morse","result":{"type":"pong"}})).unwrap();
+        drop(peer);
+        let result =
+            deadline_response(&mut BufReader::new(socket), Instant::now() + RPC_TIMEOUT).unwrap();
+        assert_eq!(result["type"], "pong");
+    }
+    #[test]
+    fn labels_follow_api_order_and_expand_without_id_sorting() {
+        let (mut r, s, o, t) = (
+            Reconciler::new(),
+            state(),
+            opts(),
+            Trace::new(None).unwrap(),
+        );
+        let a = agent("z", "w1:p2", 1, "working", None);
+        let b = agent("a", "w1:p1", 2, "idle", None);
+        assert_eq!(
+            r.reconcile(&[a.clone(), b.clone()], true, &o, &s, &t)
+                .unwrap(),
+            vec![("w1:p2".into(), "A".into()), ("w1:p1".into(), "B".into())]
+        );
+        assert_eq!(r.reconcile(&[b, a], false, &o, &s, &t).unwrap()[0].1, "A");
+        assert_eq!(label(35), "9");
+        assert_eq!(label(36), "AA");
+        assert!(pcm::valid_label(&label(16_383)));
+    }
+    #[test]
+    fn app_global_sequence_gaps_and_completion_evidence() {
+        let (mut r, s, o, t) = (
+            Reconciler::new(),
+            state(),
+            opts(),
+            Trace::new(None).unwrap(),
+        );
+        r.reconcile(&[agent("t", "w1:p1", 7, "working", None)], true, &o, &s, &t)
+            .unwrap();
+        assert!(engine::lock(&s).queue.is_empty());
+        r.reconcile(
+            &[agent("t", "w1:p1", 90, "blocked", None)],
+            false,
+            &o,
+            &s,
+            &t,
+        )
+        .unwrap();
+        assert_eq!(
+            engine::lock(&s).queue.front().unwrap().kind,
+            engine::Kind::Request
+        );
+        r.reconcile(&[agent("t", "w1:p1", 104, "idle", None)], false, &o, &s, &t)
+            .unwrap();
+        assert!(engine::lock(&s).queue.is_empty());
+        let done = agent("t", "w1:p1", 220, "idle", Some(220));
+        r.reconcile(std::slice::from_ref(&done), false, &o, &s, &t)
+            .unwrap();
+        r.reconcile(&[done], false, &o, &s, &t).unwrap();
+        assert_eq!(engine::lock(&s).queue.len(), 1);
+        assert_eq!(
+            engine::lock(&s).queue.front().unwrap().kind,
+            engine::Kind::Done
+        );
+    }
+    #[test]
+    fn late_identity_moving_terminal_reuse_and_reconnect_are_safe() {
+        let (mut r, s, mut o, t) = (
+            Reconciler::new(),
+            state(),
+            opts(),
+            Trace::new(None).unwrap(),
+        );
+        o.mode = Mode::Identity;
+        r.reconcile(&[], true, &o, &s, &t).unwrap();
+        let mut a = agent("terminal", "w1:p1", 5, "working", None);
+        r.reconcile(&[a.clone()], false, &o, &s, &t).unwrap();
+        assert_eq!(engine::lock(&s).queue.len(), 1);
+        a.agent_session = Some(json!({"value":"session","source":"first"}));
+        a.pane_id = "w2:p7".into();
+        r.reconcile(&[a.clone()], false, &o, &s, &t).unwrap();
+        assert_eq!(engine::lock(&s).queue.len(), 1);
+        a.agent_session = Some(json!({"value":"session","source":"enriched"}));
+        r.reconcile(&[a.clone()], false, &o, &s, &t).unwrap();
+        assert_eq!(engine::lock(&s).queue.len(), 1);
+        r.reconcile(&[a.clone()], true, &o, &s, &t).unwrap();
+        assert!(engine::lock(&s).queue.is_empty());
+        r.reconcile(&[], false, &o, &s, &t).unwrap();
+        let labels = r
+            .reconcile(
+                &[agent("replacement", "w2:p7", 800, "idle", Some(800))],
+                false,
+                &o,
+                &s,
+                &t,
+            )
+            .unwrap();
+        assert_eq!(labels[0].1, "A");
+        assert!(
+            engine::lock(&s)
+                .queue
+                .iter()
+                .all(|j| j.kind == engine::Kind::Startup)
+        );
+    }
+    #[test]
+    fn subscriptions_drain_buffered_events_and_mark_events_lost() {
+        let path = PathBuf::from(format!(
+            "/tmp/morse-sub-test-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let (release, held) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let request: Value = serde_json::from_slice(
+                &crate::frame(&mut BufReader::new(&mut socket))
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(request["method"], "events.subscribe");
+            assert_eq!(request["params"]["subscriptions"][0]["pane_id"], "w1:p1");
+            writeln!(
+                socket,
+                "{}\n{}\n{}",
+                json!({"id":"morse","result":{"type":"subscription_started"}}),
+                json!({"event":"pane.agent_status_changed"}),
+                json!({"id":"morse","error":{"code":"events_lost"}})
+            )
+            .unwrap();
+            let _ = held.recv_timeout(Duration::from_secs(3));
+        });
+        let sub = Subscription::start(
+            &path,
+            vec![json!({"type":"pane.agent_status_changed","pane_id":"w1:p1"})],
+        )
+        .unwrap();
+        let start = Instant::now();
+        while !sub.lost() && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(sub.lost());
+        assert!(sub.dirty());
+        drop(sub);
+        release.send(()).unwrap();
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn metadata_uses_only_owned_token_and_ttl() {
+        let path = PathBuf::from(format!(
+            "/tmp/morse-meta-test-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            for (expected, rank) in [(json!("B"), json!("00001")), (Value::Null, Value::Null)] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let request: Value = serde_json::from_slice(
+                    &crate::frame(&mut BufReader::new(&mut socket))
+                        .unwrap()
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(request["method"], "pane.report_metadata");
+                assert_eq!(
+                    request["params"],
+                    json!({"pane_id":"w1:p1","source":SOURCE,"tokens":{"morse":expected,RANK:rank},"ttl_ms":TTL})
+                );
+                writeln!(
+                    socket,
+                    "{}",
+                    json!({"id":"morse","result":{"type":"pane_metadata_reported"}})
+                )
+                .unwrap();
+            }
+        });
+        metadata(&path, "w1:p1", Some("B")).unwrap();
+        metadata(&path, "w1:p1", None).unwrap();
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn ensure_watch_invokes_an_ordinary_action_then_returns() {
+        let dir = PathBuf::from(format!(
+            "/tmp/morse-ensure-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        audio::private_dir(&dir).unwrap();
+        let mut o = opts();
+        o.state = dir.clone();
+        o.socket = dir.join("server.sock");
+        let listener = UnixListener::bind(&o.socket).unwrap();
+        let watcher_path = o.state.join(format!("{}.lock", endpoint_key(&o.socket)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let request: Value = serde_json::from_slice(
+                &crate::frame(&mut BufReader::new(&mut socket))
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(request["method"], "plugin.action.invoke");
+            assert_eq!(request["params"], json!({"action_id":"herdr.morse.watch"}));
+            let owner = lockfile(&watcher_path).unwrap();
+            owner.try_lock().unwrap();
+            writeln!(socket, "{}", json!({"id":"morse","result":{"type":"plugin_action_invoked","log":{"status":"running","log_id":"test-log"}}})).unwrap();
+            let _ = rx.recv_timeout(Duration::from_secs(3));
+            drop(owner);
+        });
+        ensure_watch(&o).unwrap();
+        ensure_watch(&o).unwrap();
+        tx.send(()).unwrap();
+        server.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    fn fixture_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "morse-{name}-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+    fn read_request(socket: &mut UnixStream) -> Value {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        serde_json::from_slice(&crate::frame(&mut BufReader::new(socket)).unwrap().unwrap())
+            .unwrap()
+    }
+    fn public_snapshot(agents: Vec<PublicAgent>) -> Snapshot {
+        Snapshot {
+            focused_pane_id: None,
+            version: "fixture".into(),
+            panes: agents
+                .iter()
+                .map(|a| Pane {
+                    pane_id: a.pane_id.clone(),
+                })
+                .collect(),
+            agents,
+        }
+    }
+    fn fixture_owner(action: &str) -> (Ownership, Value) {
+        let root = std::env::temp_dir().canonicalize().unwrap();
+        let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let result = json!({"type":"plugin_list","plugins":[{
+            "plugin_id":"herdr.morse","enabled":true,"plugin_root":root,"version":"0.1.0","platforms":[std::env::consts::OS],
+            "actions":[{"id":action,"command":[executable,action]}]
+        }]});
+        (
+            Ownership {
+                root,
+                executable,
+                action: action.into(),
+                args: vec![action.into()],
+                fingerprint: None,
+            },
+            result,
+        )
+    }
+    fn wait_until(mut condition: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !condition() {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "fixture condition timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    #[test]
+    fn independent_cli_and_actual_entry_action_ownership() {
+        assert_eq!(Ownership::action_id(None, None, "watch").unwrap(), None);
+        assert_eq!(
+            Ownership::action_id(Some("herdr.morse"), None, "watch").unwrap(),
+            None
+        );
+        assert!(Ownership::action_id(Some("other"), Some("watch"), "watch").is_err());
+        assert!(Ownership::action_id(Some("herdr.morse"), Some("watch"), "restart").is_err());
+        assert_eq!(
+            Ownership::action_id(Some("herdr.morse"), Some("restart"), "restart")
+                .unwrap()
+                .as_deref(),
+            Some("restart")
+        );
+        for action in ["watch", "restart"] {
+            let (mut owner, result) = fixture_owner(action);
+            assert!(owner.check(result.clone()).unwrap());
+            assert!(owner.check(result.clone()).unwrap());
+            for field in ["enabled", "version", "plugin_root", "actions"] {
+                let mut changed = result.clone();
+                changed["plugins"][0][field] = match field {
+                    "enabled" => json!(false),
+                    "version" => json!("replacement"),
+                    "plugin_root" => json!("/"),
+                    _ => json!([]),
+                };
+                assert!(!owner.check(changed).unwrap(), "{field}");
+            }
+            for field in ["command", "platforms"] {
+                let mut changed = result.clone();
+                changed["plugins"][0]["actions"][0][field] = json!(["changed"]);
+                assert!(!owner.check(changed).unwrap());
+            }
+            let mut changed = result.clone();
+            changed["plugins"][0]["platforms"] = json!(["windows"]);
+            assert!(!owner.check(changed).unwrap());
+            assert!(
+                !owner
+                    .check(json!({"type":"plugin_list","plugins":[]}))
+                    .unwrap()
+            );
+            assert!(
+                owner
+                    .check(json!({"type":"plugin_list","plugins":[{"enabled":true}]}))
+                    .is_err()
+            );
+            assert!(owner.check(json!({"type":"wrong","plugins":[]})).is_err());
+        }
+    }
+    #[test]
+    fn ownership_worker_unknown_cancels_and_recovery_requires_silent_baseline() {
+        let path = fixture_path("guard");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (owner, valid) = fixture_owner("restart");
+        let mut disabled = valid.clone();
+        disabled["plugins"][0]["enabled"] = json!(false);
+        let server = std::thread::spawn(move || {
+            for result in [valid.clone(), json!({"type":"malformed"}), valid, disabled] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let request = read_request(&mut socket);
+                assert_eq!(request["method"], "plugin.list");
+                assert_eq!(request["params"], json!({"plugin_id":"herdr.morse"}));
+                writeln!(socket, "{}", json!({"id":"morse","result":result})).unwrap();
+            }
+        });
+        let state = Arc::new(state());
+        let trace = Trace::new(None).unwrap();
+        let mut r = Reconciler::new();
+        let o = opts();
+        let guard = OwnershipGuard::start(path.clone(), Some(owner), state.clone()).unwrap();
+        wait_until(|| guard.latest.lock().unwrap().valid);
+        r.reconcile(
+            &[agent("t", "w1:p1", 7, "working", None)],
+            true,
+            &o,
+            &state,
+            &trace,
+        )
+        .unwrap();
+        r.reconcile(
+            &[agent("t", "w1:p1", 90, "blocked", None)],
+            false,
+            &o,
+            &state,
+            &trace,
+        )
+        .unwrap();
+        let job = engine::lock(&state).queue.front().unwrap().clone();
+        guard.thread.as_ref().unwrap().thread().unpark();
+        wait_until(|| !guard.latest.lock().unwrap().valid);
+        assert!(engine::lock(&state).resolve(&job).is_none());
+        assert!(engine::lock(&state).queue.is_empty());
+        assert!(!engine::lock(&state).shutdown);
+        let epoch = guard.latest.lock().unwrap().epoch;
+        assert!(epoch > 0);
+        guard.thread.as_ref().unwrap().thread().unpark();
+        wait_until(|| guard.latest.lock().unwrap().valid);
+        assert_eq!(guard.latest.lock().unwrap().epoch, epoch);
+        r.reconcile(
+            &[agent("t", "w1:p1", 200, "idle", Some(200))],
+            true,
+            &o,
+            &state,
+            &trace,
+        )
+        .unwrap();
+        assert!(engine::lock(&state).queue.is_empty());
+        guard.thread.as_ref().unwrap().thread().unpark();
+        wait_until(|| guard.latest.lock().unwrap().revoked);
+        assert!(!guard.latest.lock().unwrap().valid);
+        drop(guard);
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn rejected_metadata_is_local_backed_off_and_plain_cues_survive() {
+        let path = fixture_path("rejected");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            for (pane, response) in [
+                (
+                    "w1:p1",
+                    json!({"id":"morse","error":{"code":"metadata_token_limit"}}),
+                ),
+                (
+                    "w1:p2",
+                    json!({"id":"morse","result":{"type":"pane_metadata_reported"}}),
+                ),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let request = read_request(&mut socket);
+                assert_eq!(request["params"]["pane_id"], pane);
+                writeln!(socket, "{response}").unwrap();
+            }
+        });
+        let mut snap = public_snapshot(vec![
+            agent("bad", "w1:p1", 7, "working", None),
+            agent("healthy", "w1:p2", 8, "working", None),
+        ]);
+        let labels = vec![("w1:p1".into(), "A".into()), ("w1:p2".into(), "B".into())];
+        let mut m = Metadata::default();
+        let trace = Trace::new(None).unwrap();
+        m.sync(labels.clone(), &snap, Instant::now());
+        m.pump(&path, &trace, || true);
+        server.join().unwrap();
+        assert_eq!(m.panes["w1:p1"].failures, 1);
+        let retry = m.panes["w1:p1"].next_attempt;
+        assert!(!m.ready("w1:p1", "A", Instant::now()));
+        assert!(m.ready("w1:p2", "B", Instant::now()));
+        let (mut r, s, o) = (Reconciler::new(), state(), opts());
+        r.reconcile_labeled(&snap.agents, true, &o, &s, &trace, Some(&m), None)
+            .unwrap();
+        snap.agents[0].agent_status = "blocked".into();
+        snap.agents[0].state_change_seq = 90;
+        snap.agents[1].agent_status = "idle".into();
+        snap.agents[1].state_change_seq = 104;
+        snap.agents[1].completion_seq = Some(104);
+        snap.agents[1].tokens.insert("morse".into(), "B".into());
+        m.sync(labels, &snap, Instant::now());
+        assert_eq!(m.panes["w1:p1"].next_attempt, retry);
+        r.reconcile_labeled(&snap.agents, false, &o, &s, &trace, Some(&m), None)
+            .unwrap();
+        let state = engine::lock(&s);
+        assert_eq!(state.queue.len(), 2);
+        assert!(
+            state
+                .queue
+                .iter()
+                .any(|job| job.kind == engine::Kind::Request
+                    && state.resolve(job).unwrap().label.is_none())
+        );
+        assert!(state.queue.iter().any(|job| job.kind == engine::Kind::Done
+            && state.resolve(job).unwrap().label.as_deref() == Some("B")));
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn slow_metadata_is_budgeted_rotates_and_yields_to_snapshots_and_stop() {
+        let path = fixture_path("slow");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            for pane in ["w1:p0", "w1:p1"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let request = read_request(&mut socket);
+                assert_eq!(request["method"], "pane.report_metadata");
+                assert_eq!(request["params"]["pane_id"], pane);
+                std::thread::sleep(Duration::from_millis(150));
+                writeln!(socket, "{}", json!({"id":"morse","result":{}})).unwrap();
+                let (mut socket, _) = listener.accept().unwrap();
+                assert_eq!(read_request(&mut socket)["method"], "session.snapshot");
+                writeln!(socket, "{}", json!({"id":"morse","result":{"snapshot":{"version":"fixture",
+                    "panes":[{"pane_id":"w1:p19"}],"agents":[{"terminal_id":"t19","pane_id":"w1:p19","agent":"claude",
+                        "agent_session":null,"agent_status":"blocked","state_change_seq":90,"completion_seq":null,"tokens":{}}]}}})).unwrap();
+            }
+        });
+        let snap = public_snapshot(
+            (0..20)
+                .map(|i| agent(&format!("t{i}"), &format!("w1:p{i}"), 1, "working", None))
+                .collect(),
+        );
+        let labels = snap
+            .agents
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.pane_id.clone(), label(i)))
+            .collect();
+        let trace = Trace::new(None).unwrap();
+        let mut m = Metadata::default();
+        m.sync(labels, &snap, Instant::now());
+        let (mut r, s, o) = (Reconciler::new(), state(), opts());
+        r.reconcile_labeled(&snap.agents, true, &o, &s, &trace, Some(&m), None)
+            .unwrap();
+        for count in 1..=2 {
+            let start = Instant::now();
+            m.pump(&path, &trace, || true);
+            assert!(start.elapsed() < Duration::from_secs(1));
+            assert_eq!(
+                m.panes.values().filter(|p| p.published.is_some()).count(),
+                count
+            );
+            let updated = snapshot(&path).unwrap();
+            r.reconcile_labeled(&updated.agents, false, &o, &s, &trace, Some(&m), None)
+                .unwrap();
+            assert_eq!(engine::lock(&s).queue.len(), 1);
+            assert_eq!(
+                engine::lock(&s).queue.front().unwrap().kind,
+                engine::Kind::Request
+            );
+        }
+        let start = Instant::now();
+        m.pump(&path, &trace, || false);
+        assert!(start.elapsed() < Duration::from_millis(100));
+        assert_eq!(m.rotation.len(), 20);
+        assert_eq!(m.degraded(Instant::now()), 18);
+        assert!(!m.ready(
+            "w1:p0",
+            "A",
+            Instant::now() + Duration::from_millis(TTL + 1)
+        ));
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn cleanup_rejection_retries_locally_then_expires_without_global_reset() {
+        let path = fixture_path("cleanup");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            assert_eq!(read_request(&mut socket)["method"], "pane.get");
+            writeln!(
+                socket,
+                "{}",
+                json!({"id":"morse","error":{"code":"pane_not_found"}})
+            )
+            .unwrap();
+        });
+        let mut m = Metadata::default();
+        m.rotation.push_back("w1:p1".into());
+        m.panes.insert(
+            "w1:p1".into(),
+            Publication {
+                desired: Some("A".into()),
+                observed: Some("A".into()),
+                published: Some(("A".into(), Instant::now())),
+                failures: 0,
+                next_attempt: Instant::now(),
+            },
+        );
+        let snap = Snapshot {
+            focused_pane_id: None,
+            version: "fixture".into(),
+            agents: Vec::new(),
+            panes: vec![Pane {
+                pane_id: "w1:p1".into(),
+            }],
+        };
+        m.sync(Vec::new(), &snap, Instant::now());
+        m.pump(&path, &Trace::new(None).unwrap(), || true);
+        assert_eq!(m.panes["w1:p1"].failures, 1);
+        assert!(m.panes["w1:p1"].published.is_some());
+        m.sync(
+            Vec::new(),
+            &snap,
+            Instant::now() + Duration::from_millis(TTL + 1),
+        );
+        assert!(m.panes.is_empty());
+        assert!(m.rotation.is_empty());
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn metadata_coalesces_latest_labels_and_identity_slots_are_unique() {
+        let snap = public_snapshot(
+            (0..1000)
+                .map(|i| agent(&format!("t{i}"), &format!("w1:p{i}"), 1, "working", None))
+                .collect(),
+        );
+        let r = Reconciler::new();
+        let assignments = r.assignments(&snap.agents, Mode::Identity);
+        assert_eq!(
+            assignments
+                .iter()
+                .map(|(slot, _)| slot)
+                .collect::<HashSet<_>>()
+                .len(),
+            1000
+        );
+        assert_eq!(assignments.last().unwrap().0, 999);
+        let mut m = Metadata::default();
+        m.sync(vec![("w1:p0".into(), "A".into())], &snap, Instant::now());
+        m.sync(vec![("w1:p0".into(), "Z".into())], &snap, Instant::now());
+        assert_eq!(m.rotation.len(), 1);
+        assert_eq!(m.panes.len(), 1);
+        assert_eq!(m.panes["w1:p0"].desired.as_deref(), Some("Z"));
+        assert!(!m.ready("w1:p0", "Z", Instant::now()));
+    }
+    #[test]
+    fn rpc_whole_response_deadline_rejects_trickle_frames() {
+        let path = fixture_path("trickle");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            read_request(&mut socket);
+            for _ in 0..10 {
+                if socket.write_all(b" ").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        });
+        let start = Instant::now();
+        assert!(rpc(&path, "plugin.list", json!({"plugin_id":"herdr.morse"})).is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn strict_scoped_subscriptions_and_owned_token_patch() {
+        assert!(
+            topology()
+                .iter()
+                .all(|v| v["type"] != "pane.agent_status_changed")
+        );
+        assert_ne!(endpoint_key(Path::new("/a")), endpoint_key(Path::new("/b")));
+        assert!(parse_mode("auto").is_ok());
+        assert!(parse_mode("spaces").is_ok_and(|m| m == Mode::Grouped));
+        assert!(parse_mode("bogus").is_err());
+    }
+    #[test]
+    fn rank_inverts_label_and_sorts_lexicographically() {
+        for slot in [0, 1, 25, 35, 36, 71, 1_295, 16_383] {
+            assert_eq!(rank(&label(slot)), slot);
+        }
+        let mut ranks: Vec<_> = [36, 2, 35, 0].map(|s| format!("{:05}", s)).into();
+        ranks.sort();
+        assert_eq!(ranks, ["00000", "00002", "00035", "00036"]);
+    }
+    #[test]
+    fn priority_mode_labels_follow_native_priority_order() {
+        let (mut r, s, mut o, t) = (
+            Reconciler::new(),
+            state(),
+            opts(),
+            Trace::new(None).unwrap(),
+        );
+        o.mode = Mode::Priority;
+        let agents = [
+            agent("seen", "w1:p1", 5, "idle", None),
+            agent("work-old", "w1:p2", 3, "working", None),
+            agent("block", "w1:p3", 1, "blocked", None),
+            agent("work-new", "w1:p4", 9, "working", None),
+            agent("done", "w1:p5", 2, "done", None),
+        ];
+        let labels: HashMap<_, _> = r
+            .reconcile(&agents, true, &o, &s, &t)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(labels["w1:p3"], "A");
+        assert_eq!(labels["w1:p5"], "B");
+        assert_eq!(labels["w1:p4"], "C");
+        assert_eq!(labels["w1:p2"], "D");
+        assert_eq!(labels["w1:p1"], "E");
+    }
+    #[test]
+    fn done_for_the_focused_pane_is_suppressed_but_request_is_not() {
+        let (mut r, s, o, t) = (
+            Reconciler::new(),
+            state(),
+            opts(),
+            Trace::new(None).unwrap(),
+        );
+        r.reconcile_labeled(
+            &[agent("t", "w1:p1", 7, "working", None)],
+            true,
+            &o,
+            &s,
+            &t,
+            None,
+            Some("w1:p1"),
+        )
+        .unwrap();
+        let done = agent("t", "w1:p1", 20, "idle", Some(20));
+        r.reconcile_labeled(&[done], false, &o, &s, &t, None, Some("w1:p1"))
+            .unwrap();
+        assert!(engine::lock(&s).queue.is_empty());
+        r.reconcile_labeled(
+            &[agent("t", "w1:p1", 30, "blocked", None)],
+            false,
+            &o,
+            &s,
+            &t,
+            None,
+            Some("w1:p1"),
+        )
+        .unwrap();
+        assert_eq!(
+            engine::lock(&s).queue.front().unwrap().kind,
+            engine::Kind::Request
+        );
+        let (mut r, s) = (Reconciler::new(), state());
+        r.reconcile_labeled(
+            &[agent("t", "w1:p1", 7, "working", None)],
+            true,
+            &o,
+            &s,
+            &t,
+            None,
+            Some("w1:p2"),
+        )
+        .unwrap();
+        r.reconcile_labeled(
+            &[agent("t", "w1:p1", 20, "idle", Some(20))],
+            false,
+            &o,
+            &s,
+            &t,
+            None,
+            Some("w1:p2"),
+        )
+        .unwrap();
+        assert_eq!(
+            engine::lock(&s).queue.front().unwrap().kind,
+            engine::Kind::Done
+        );
+    }
+    #[test]
+    fn identity_slots_survive_a_restart_by_agent_session() {
+        let store = std::env::temp_dir().join(format!(
+            "morse-identity-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (s, mut o, t) = (state(), opts(), Trace::new(None).unwrap());
+        o.mode = Mode::Identity;
+        let with_session = |id: &str, pane: &str, session: &str| {
+            let mut a = agent(id, pane, 1, "idle", None);
+            a.agent_session =
+                Some(json!({"source":"hook","agent":"claude","kind":"session_id","value":session}));
+            a
+        };
+        let mut first = Reconciler::persistent(store.clone());
+        let labels = first
+            .reconcile(
+                &[
+                    with_session("t1", "w1:p1", "s1"),
+                    with_session("t2", "w1:p2", "s2"),
+                ],
+                true,
+                &o,
+                &s,
+                &t,
+            )
+            .unwrap();
+        assert_eq!(labels[1].1, "B");
+        drop(first);
+        let mut second = Reconciler::persistent(store.clone());
+        let labels = second
+            .reconcile(&[with_session("t9", "w2:p1", "s2")], true, &o, &s, &t)
+            .unwrap();
+        assert_eq!(labels, vec![("w2:p1".into(), "B".into())]);
+        std::fs::remove_file(store).unwrap();
+    }
+    #[test]
+    fn view_request_sorts_by_owned_rank_token() {
+        let path = PathBuf::from(format!(
+            "/tmp/morse-view-test-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let request: Value = serde_json::from_slice(
+                &crate::frame(&mut BufReader::new(&mut socket))
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(request["method"], "agent.view.set");
+            assert_eq!(
+                request["params"],
+                json!({"source":SOURCE,"label":"morse priority","sort":[{"field":{"token":RANK},"order":"asc"}]})
+            );
+            writeln!(
+                socket,
+                "{}",
+                json!({"id":"morse","result":{"type":"agent_view","active":true,"source":SOURCE,"label":"morse priority"}})
+            )
+            .unwrap();
+        });
+        set_view(&path, Mode::Priority).unwrap();
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+}
