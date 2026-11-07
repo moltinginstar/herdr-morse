@@ -29,15 +29,15 @@ if [ "${1:-}" = "--source-hash" ]; then
 fi
 
 case "$(uname -s)" in
-    Darwin) platform="macos-universal" ;;
-    Linux)
-        case "$(uname -m)" in
-            aarch64 | arm64) platform="linux-aarch64" ;;
-            x86_64 | amd64) platform="linux-x86_64" ;;
-            *) platform="linux-$(uname -m)" ;;
-        esac
-        ;;
-    *) platform="unsupported" ;;
+Darwin) platform="macos-universal" ;;
+Linux)
+    case "$(uname -m)" in
+    aarch64 | arm64) platform="linux-aarch64" ;;
+    x86_64 | amd64) platform="linux-x86_64" ;;
+    *) platform="linux-$(uname -m)" ;;
+    esac
+    ;;
+*) platform="unsupported" ;;
 esac
 
 version="$(sed -n 's/^version = "\(.*\)"$/\1/p' herdr-plugin.toml)"
