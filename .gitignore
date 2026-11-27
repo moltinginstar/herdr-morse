@@ -7,3 +7,6 @@ ROADMAP.md
 AGENTS.local.md
 CLAUDE.local.md
 .claude/
+
+# Local files
+/.local/
