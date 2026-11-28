@@ -1222,7 +1222,7 @@ impl Reconciler {
                 json!({"event":"stock_decision","decision":result,"revision":self.revision}),
             );
         }
-        trace.event(json!({"event":"stock_snapshot","baseline":baseline,"revision":self.revision,"labels":labels}));
+        trace.event(json!({"event":"stock_snapshot","baseline":baseline,"revision":self.revision,"labels":labels,"startup_waiting":state.waiting()}));
         self.previous = next;
         if opts.mode == Mode::Identity {
             self.remember();
@@ -2850,6 +2850,46 @@ mod tests {
         );
         assert!(state.queue.iter().any(|job| job.kind == engine::Kind::Done
             && state.resolve(job).unwrap().label.as_deref() == Some("B")));
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn a_startup_waits_for_its_letter_to_be_published() {
+        let path = fixture_path("late-letter");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let request = read_request(&mut socket);
+            assert_eq!(request["method"], "pane.report_metadata");
+            assert_eq!(request["params"]["pane_id"], "w1:p1");
+            writeln!(socket, "{}", json!({"id":"morse","result":{}})).unwrap();
+        });
+        let (mut r, s, o, t) = (
+            Reconciler::new(),
+            state(),
+            opts(),
+            Trace::new(None).unwrap(),
+        );
+        let mut m = Metadata::default();
+        r.reconcile_labeled(&[], true, &o, &s, &t, Some(&m))
+            .unwrap();
+        let mut codex = agent("codex", "w1:p1", 3, "working", None);
+        codex.agent = Some("codex".into());
+        let snap = public_snapshot(vec![codex]);
+        m.sync(vec![("w1:p1".into(), "A".into())], &snap, Instant::now());
+        // Herdr lists the agent before the watcher has written its letter.
+        r.reconcile_labeled(&snap.agents, false, &o, &s, &t, Some(&m))
+            .unwrap();
+        assert!(engine::lock(&s).queue.is_empty());
+        m.pump(&path, &t, || true);
+        server.join().unwrap();
+        r.reconcile_labeled(&snap.agents, false, &o, &s, &t, Some(&m))
+            .unwrap();
+        let state = engine::lock(&s);
+        assert_eq!(state.queue.len(), 1);
+        let job = state.queue.front().unwrap();
+        assert_eq!(job.kind, engine::Kind::Startup);
+        assert_eq!(state.resolve(job).unwrap().label.as_deref(), Some("A"));
+        assert_eq!(state.waiting(), 0);
         std::fs::remove_file(path).unwrap();
     }
     #[test]

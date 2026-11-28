@@ -5,6 +5,14 @@ use std::time::{Duration, Instant};
 
 pub const QUEUE_LIMIT: usize = 32;
 const SEEN_LIMIT: usize = 512;
+/// How long a new agent's startup waits for its label to be published. A
+/// new pane is normally written in the same loop pass that first sees it,
+/// or within a few 60 ms passes when a relabel fills the two-write chunk;
+/// one rejected write costs its 400 ms RPC deadline plus a two-second
+/// backoff, and the engine sees the result at the next read (at most
+/// 500 ms later). Five seconds, the local metadata TTL, covers that one
+/// retry; a later cue would no longer sound like the agent's start.
+pub const STARTUP_LABEL_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Cues {
@@ -138,6 +146,8 @@ pub struct State {
     pub revision: u64,
     pub cues: Cues,
     pub queue: VecDeque<Job>,
+    /// Startups admitted before their label was published, oldest first.
+    waiting: VecDeque<Job>,
     agents: HashMap<String, (Agent, u64)>,
     initialized: bool,
     seen: VecDeque<String>,
@@ -157,6 +167,7 @@ impl State {
             revision: 0,
             cues: Cues::default(),
             queue: VecDeque::new(),
+            waiting: VecDeque::new(),
             agents: HashMap::new(),
             initialized: false,
             seen: VecDeque::new(),
@@ -187,8 +198,35 @@ impl State {
         if self.seen.contains(&job.event_id) || !self.pending.insert(job.event_id.clone()) {
             return "duplicate";
         }
-        self.push_pending(job);
+        if job.kind == Kind::Startup {
+            self.release(job);
+        } else {
+            self.push_pending(job);
+        }
         "queued"
+    }
+
+    /// Queues an admitted startup once its label is published, keeps it
+    /// waiting for one until `STARTUP_LABEL_WAIT`, and otherwise drops it.
+    fn release(&mut self, job: Job) {
+        match self.current(&job) {
+            _ if job.created.elapsed() > STARTUP_LABEL_WAIT => self.abandon(&job),
+            Some(current) if current.label.is_some() => self.push_pending(job),
+            Some(_) => {
+                if self.waiting.len() == QUEUE_LIMIT
+                    && let Some(evicted) = self.waiting.pop_front()
+                {
+                    self.pending.remove(&evicted.event_id);
+                }
+                self.waiting.push_back(job);
+            }
+            _ => self.abandon(&job),
+        }
+    }
+
+    /// Startups still waiting for a label.
+    pub fn waiting(&self) -> usize {
+        self.waiting.len()
     }
 
     fn push_pending(&mut self, job: Job) {
@@ -253,6 +291,7 @@ impl State {
             Message::Shutdown => {
                 self.shutdown = true;
                 self.queue.clear();
+                self.waiting.clear();
                 self.pending.clear();
                 Ok("shutdown")
             }
@@ -344,9 +383,12 @@ impl State {
                 }
                 self.agents = next;
                 if universal_baseline || self.native_sound {
-                    for job in self.queue.drain(..) {
+                    for job in self.queue.drain(..).chain(self.waiting.drain(..)) {
                         self.pending.remove(&job.event_id);
                     }
+                }
+                for job in std::mem::take(&mut self.waiting) {
+                    self.release(job);
                 }
                 if !self.native_sound {
                     for job in starts {
@@ -402,12 +444,34 @@ impl State {
                 if self.resolve(&job).is_none() {
                     return Ok("stale_notification");
                 }
-                Ok(self.enqueue(job))
+                let target = (job.key.clone(), job.generation);
+                let decision = self.enqueue(job);
+                // The agent's first request or finish supersedes a startup
+                // still waiting for its label: it must not play after it.
+                if decision == "queued" && target.0.is_some() {
+                    let pending = &mut self.pending;
+                    self.waiting.retain(|waiting| {
+                        let superseded =
+                            (&waiting.key, waiting.generation) == (&target.0, target.1);
+                        if superseded {
+                            pending.remove(&waiting.event_id);
+                        }
+                        !superseded
+                    });
+                }
+                Ok(decision)
             }
         }
     }
 
     pub fn resolve(&self, job: &Job) -> Option<Resolved> {
+        self.current(job)
+            .filter(|current| job.kind != Kind::Startup || current.label.is_some())
+    }
+
+    /// The job's current label and cues, or `None` once it is stale; a
+    /// startup may still lack its label.
+    fn current(&self, job: &Job) -> Option<Resolved> {
         if job.epoch != self.epoch || self.shutdown || !self.hello || self.native_sound {
             return None;
         }
@@ -429,9 +493,6 @@ impl State {
         } else {
             None
         };
-        if job.kind == Kind::Startup && label.is_none() {
-            return None;
-        }
         Some(Resolved {
             label,
             revision: self.revision,
@@ -718,6 +779,167 @@ mod tests {
         assert!(!s.retry(job));
         assert!(!s.pending.contains("evicted"));
         assert!(!s.seen.contains(&"evicted".to_owned()));
+    }
+
+    #[test]
+    fn startup_waits_for_a_late_label_then_plays_once() {
+        let mut s = state();
+        snapshot(&mut s, 1, true, vec![]);
+        // Herdr lists the agent before its letter is published.
+        snapshot(
+            &mut s,
+            2,
+            false,
+            vec![agent("a", Value::Null, 3, "working")],
+        );
+        snapshot(&mut s, 3, false, vec![agent("a", Value::Null, 4, "idle")]);
+        assert!(s.queue.is_empty());
+        assert_eq!(s.waiting(), 1);
+        snapshot(&mut s, 4, false, vec![agent("a", json!("A"), 4, "idle")]);
+        assert_eq!(s.waiting(), 0);
+        assert_eq!(s.queue.len(), 1);
+        assert_eq!(s.queue[0].kind, Kind::Startup);
+        assert_eq!(s.resolve(&s.queue[0]).unwrap().label.as_deref(), Some("A"));
+        snapshot(&mut s, 5, false, vec![agent("a", json!("A"), 4, "idle")]);
+        assert_eq!(s.queue.len(), 1);
+        let job = s.queue.pop_front().unwrap();
+        s.complete(&job);
+        snapshot(&mut s, 6, false, vec![agent("a", json!("A"), 5, "working")]);
+        assert!(s.queue.is_empty());
+        assert_eq!(s.waiting(), 0);
+        assert!(s.pending.is_empty());
+    }
+
+    #[test]
+    fn startup_without_a_label_is_dropped_at_the_deadline_or_when_the_agent_goes() {
+        let mut s = state();
+        snapshot(&mut s, 1, true, vec![]);
+        snapshot(
+            &mut s,
+            2,
+            false,
+            vec![agent("late", Value::Null, 1, "working")],
+        );
+        s.waiting[0].created = Instant::now() - STARTUP_LABEL_WAIT + Duration::from_millis(500);
+        snapshot(
+            &mut s,
+            3,
+            false,
+            vec![agent("late", Value::Null, 1, "working")],
+        );
+        assert_eq!(s.waiting(), 1);
+        s.waiting[0].created = Instant::now() - STARTUP_LABEL_WAIT - Duration::from_millis(1);
+        snapshot(
+            &mut s,
+            4,
+            false,
+            vec![agent("late", json!("A"), 1, "working")],
+        );
+        assert!(s.queue.is_empty());
+        assert_eq!(s.waiting(), 0);
+        assert!(s.pending.is_empty());
+
+        snapshot(
+            &mut s,
+            5,
+            false,
+            vec![agent("gone", Value::Null, 1, "working")],
+        );
+        assert_eq!(s.waiting(), 1);
+        snapshot(&mut s, 6, false, vec![]);
+        assert_eq!(s.waiting(), 0);
+        assert!(s.pending.is_empty());
+
+        let replaced = |name: &str| {
+            let mut a = agent("pane", Value::Null, 1, "working");
+            a["agent"] = json!(name);
+            a
+        };
+        snapshot(&mut s, 7, false, vec![replaced("codex")]);
+        let first = s.waiting[0].event_id.clone();
+        let mut next = replaced("claude");
+        next["label"] = json!("A");
+        snapshot(&mut s, 8, false, vec![next]);
+        assert_eq!(s.waiting(), 0);
+        assert_eq!(s.queue.len(), 1);
+        assert_ne!(s.queue[0].event_id, first);
+        assert!(!s.pending.contains(&first));
+
+        snapshot(
+            &mut s,
+            9,
+            false,
+            vec![agent("reconnect", Value::Null, 1, "working")],
+        );
+        assert_eq!(s.waiting(), 1);
+        snapshot(
+            &mut s,
+            10,
+            true,
+            vec![agent("reconnect", json!("A"), 1, "working")],
+        );
+        assert_eq!(s.waiting(), 0);
+        assert!(s.queue.is_empty());
+
+        snapshot(
+            &mut s,
+            11,
+            false,
+            vec![agent("guarded", Value::Null, 1, "working")],
+        );
+        assert_eq!(s.waiting(), 1);
+        s.native_sound = true;
+        snapshot(
+            &mut s,
+            12,
+            false,
+            vec![agent("guarded", json!("A"), 1, "working")],
+        );
+        assert_eq!(s.waiting(), 0);
+        assert!(s.queue.is_empty());
+        assert!(s.pending.is_empty());
+    }
+
+    #[test]
+    fn a_request_or_finish_supersedes_a_startup_still_waiting_for_its_label() {
+        let mut s = state();
+        snapshot(&mut s, 1, true, vec![]);
+        snapshot(
+            &mut s,
+            2,
+            false,
+            vec![
+                agent("a", Value::Null, 1, "working"),
+                agent("b", Value::Null, 1, "working"),
+            ],
+        );
+        assert_eq!(s.waiting(), 2);
+        snapshot(
+            &mut s,
+            3,
+            false,
+            vec![
+                agent("a", Value::Null, 2, "done"),
+                agent("b", Value::Null, 1, "working"),
+            ],
+        );
+        let done = json!({"type":"notification","event_id":"done-a","key":"a","kind":"done","state_seq":2,"revision":3});
+        assert_eq!(apply(&mut s, done), "queued");
+        assert_eq!(s.waiting(), 1);
+        assert_eq!(s.queue.len(), 1);
+        assert!(s.resolve(&s.queue[0]).unwrap().label.is_none());
+        snapshot(
+            &mut s,
+            4,
+            false,
+            vec![
+                agent("a", json!("A"), 2, "done"),
+                agent("b", json!("B"), 1, "working"),
+            ],
+        );
+        let kinds: Vec<_> = s.queue.iter().map(|j| (j.key.as_deref(), j.kind)).collect();
+        assert_eq!(kinds, [(Some("a"), Kind::Done), (Some("b"), Kind::Startup)]);
+        assert_eq!(s.resolve(&s.queue[0]).unwrap().label.as_deref(), Some("A"));
     }
 
     #[test]
