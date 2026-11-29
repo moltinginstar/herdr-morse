@@ -1,6 +1,6 @@
 id = "herdr.morse"
 name = "herdr-morse"
-version = "0.1.0"
+version = "0.1.1"
 min_herdr_version = "0.9.5"
 description = "Give each agent a Morse-code letter in the sidebar and before its done and request sounds"
 platforms = ["macos", "linux"]
