@@ -10,6 +10,8 @@ Here's how it works:
 2. At startup and before each notification, they identify themselves using Morse code
 3. Each connected machine is assigned a distinct pitch from a C major chord, starting at C5 locally, then E5, G5, C6, and so on for remotes
 
+<https://github.com/user-attachments/assets/ff6d3309-8cab-44da-bbef-82a166fab231>
+
 ## Requirements
 
 - [Herdr](https://herdr.dev) 0.9.5 or newer, on macOS or Linux
