@@ -94,6 +94,11 @@ jobs:
         run: |
           set -eu
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' herdr-plugin.toml)"
+          if ! gh release view "v$version" > /dev/null 2>&1 &&
+            git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null; then
+            echo "v$version is tagged and the release workflow is publishing it"
+            exit 0
+          fi
           released="$(gh release download "v$version" --pattern SOURCE.sha256 --output - 2>/dev/null || true)"
           if [ "$released" != "$(sh build.sh --source-hash)" ]; then
             echo "::warning::main's source differs from release v$version; bump the version and tag a release"
