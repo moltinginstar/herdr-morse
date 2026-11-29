@@ -81,26 +81,24 @@ jobs:
           grep -q "cargo is not on PATH" install.log
           test ! -e target/release/herdr-morse
 
-  released:
-    # A reminder, not a gate: main has source changes no release covers
-    # until the next tag, and installs build those with cargo.
+  tagged:
+    # A reminder, not a gate: until the next tag, installs of main build with
+    # cargo. It compares main with its version's tag rather than with the
+    # published release, which the tag's own workflow builds a minute later.
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: main's source has a release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: main's source matches its version's tag
         run: |
           set -eu
-          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' herdr-plugin.toml)"
-          if ! gh release view "v$version" > /dev/null 2>&1 &&
-            git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null; then
-            echo "v$version is tagged and the release workflow is publishing it"
-            exit 0
+          tag="v$(sed -n 's/^version = "\(.*\)"$/\1/p' herdr-plugin.toml)"
+          tagged=""
+          if git fetch -q --depth=1 origin "refs/tags/$tag:refs/tags/$tag"; then
+            dir="$(mktemp -d)"
+            git archive "$tag" src Cargo.toml Cargo.lock | tar -x -C "$dir"
+            tagged="$(cd "$dir" && sh "$GITHUB_WORKSPACE/build.sh" --source-hash)"
           fi
-          released="$(gh release download "v$version" --pattern SOURCE.sha256 --output - 2>/dev/null || true)"
-          if [ "$released" != "$(sh build.sh --source-hash)" ]; then
-            echo "::warning::main's source differs from release v$version; bump the version and tag a release"
-            exit 1
+          if [ "$tagged" != "$(sh build.sh --source-hash)" ]; then
+            echo "::warning::main's source differs from $tag; bump the version and tag a release"
           fi
